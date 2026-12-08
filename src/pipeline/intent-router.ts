@@ -1,3 +1,7 @@
+import {
+  isImmediateHistoryRecallDirective,
+  parseDigestItemDirective
+} from "../directives/directive-handler.js";
 import type { ChannelInboundMessage } from "../domain/types.js";
 import type { Clock } from "../ports/clock.js";
 import type { ModelGateway } from "../ports/model-gateway.js";
@@ -50,25 +54,36 @@ export class IntentRouter {
 
   detectImmediateAction(message: ChannelInboundMessage): ImmediateAction {
     const trimmed = message.text.trim();
+    if (this.hasQuietCaptureOverride(trimmed)) {
+      return { kind: "buffered" };
+    }
     if (IMMEDIATE_DIRECTIVE_PREFIX_REGEX.test(trimmed)) {
       return { kind: "immediate_directive", text: trimmed };
     }
     if (DIGEST_PULL_REGEX.test(trimmed)) {
       return { kind: "digest_pull" };
     }
-    if (!this.hasQuietCaptureOverride(trimmed)) {
-      if (parseProfileEditDirective(trimmed) !== undefined) {
-        return { kind: "immediate_directive", text: trimmed };
-      }
-      const nowMs = this.clock.now().getTime();
-      if (
-        parseNaturalReminder(trimmed, nowMs, this.timezoneOffsetMinutes) !==
-          undefined ||
-        (this.modelGateway.parseReminder !== undefined &&
-          hasReminderDirectiveCue(trimmed))
-      ) {
-        return { kind: "immediate_directive", text: trimmed };
-      }
+    if (parseProfileEditDirective(trimmed) !== undefined) {
+      return { kind: "immediate_directive", text: trimmed };
+    }
+    const nowMs = this.clock.now().getTime();
+    if (
+      parseNaturalReminder(trimmed, nowMs, this.timezoneOffsetMinutes) !==
+        undefined ||
+      (this.modelGateway.parseReminder !== undefined &&
+        hasReminderDirectiveCue(trimmed))
+    ) {
+      return { kind: "immediate_directive", text: trimmed };
+    }
+    if (parseDigestItemDirective(trimmed) !== undefined) {
+      return { kind: "immediate_directive", text: trimmed };
+    }
+    if (
+      (message.attachments?.length ?? 0) === 0 &&
+      extractLinksFromMessage(message).length === 0 &&
+      isImmediateHistoryRecallDirective(trimmed)
+    ) {
+      return { kind: "immediate_directive", text: trimmed };
     }
     return { kind: "buffered" };
   }

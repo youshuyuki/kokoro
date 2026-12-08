@@ -781,14 +781,27 @@ export class KnowledgeIndex {
     return references;
   }
 
+  formatHitsAsArchiveHints(hits: KnowledgeSearchResult[]): string[] {
+    return hits.map((hit) => {
+      const c = hit.capture;
+      const title = c.title ?? c.id;
+      const summary = c.summary ?? c.rawText.slice(0, 120);
+      const tags = c.tags.length > 0 ? ` [${c.tags.join(", ")}]` : "";
+      const timestamp = new Date(c.createdAtMs).toISOString();
+      const links =
+        c.originalLinks.length > 0
+          ? c.originalLinks.map((l) => l.url).join(" | ")
+          : "无";
+      const keyPoints =
+        c.keyPoints.length > 0 ? c.keyPoints.join("；") : "无";
+      const annotations =
+        c.rawAnnotations.length > 0 ? c.rawAnnotations.join(" / ") : "无";
+      return `${title}${tags} (${timestamp})：摘要：${summary} | 要点：${keyPoints} | 原链：${links} | 当时批注：${annotations}`;
+    });
+  }
+
   formatArchiveHints(queryText: string, limit = 5): string[] {
     const hits = this.search(queryText, { limit, minScore: 0.08 });
-    return hits.map((hit) => {
-      const title = hit.capture.title ?? hit.capture.id;
-      const summary = hit.capture.summary ?? hit.capture.rawText.slice(0, 80);
-      const tags =
-        hit.capture.tags.length > 0 ? ` [${hit.capture.tags.join(", ")}]` : "";
-      return `${title}${tags}：${summary}`;
-    });
+    return this.formatHitsAsArchiveHints(hits);
   }
 }

@@ -11,9 +11,12 @@ import type {
 import type { Clock } from "../../src/ports/clock.js";
 import type {
   ExternalToolsPort,
+  ExtractVideoKeyframesResult,
   WebPageContent
 } from "../../src/ports/external-tools.js";
 import type {
+  AnalyzeImageInput,
+  AnalyzeImageResult,
   DigestCaptureInput,
   DigestCaptureResult,
   IntentClassificationInput,
@@ -221,6 +224,7 @@ export class FakeModelGateway implements ModelGateway {
   readonly classifyCalls: IntentClassificationInput[] = [];
   readonly digestCalls: DigestCaptureInput[] = [];
   readonly replyCalls: ReplyDirectiveInput[] = [];
+  readonly analyzeImageCalls: AnalyzeImageInput[] = [];
 
   onClassifyIntent?: (
     input: IntentClassificationInput
@@ -231,6 +235,24 @@ export class FakeModelGateway implements ModelGateway {
   onReplyDirective?: (
     input: ReplyDirectiveInput
   ) => Promise<ReplyDirectiveResult> | ReplyDirectiveResult;
+  onAnalyzeImage?: (
+    input: AnalyzeImageInput
+  ) => Promise<AnalyzeImageResult> | AnalyzeImageResult;
+
+  get analyzeImage(): ModelGateway["analyzeImage"] {
+    const handler = this.onAnalyzeImage;
+    if (!handler) {
+      return undefined;
+    }
+    return async (input: AnalyzeImageInput): Promise<ModelResponse<AnalyzeImageResult>> => {
+      this.analyzeImageCalls.push(input);
+      const data = await handler(input);
+      return {
+        data,
+        usage: { inputTokens: 40, outputTokens: 20, totalTokens: 60, model: "fake-vision" }
+      };
+    };
+  }
 
   async classifyIntent(
     input: IntentClassificationInput
@@ -285,7 +307,15 @@ export class FakeModelGateway implements ModelGateway {
 
 export class FakeExternalToolsPort implements ExternalToolsPort {
   readonly fetchedUrls: string[] = [];
+  readonly extractedKeyframeRequests: Array<{
+    url: string;
+    options?: { maxFrames?: number; instruction?: string };
+  }> = [];
   onFetchWebPage?: (url: string) => Promise<WebPageContent | undefined>;
+  onExtractBilibiliKeyframes?: (
+    url: string,
+    options?: { maxFrames?: number; instruction?: string }
+  ) => Promise<ExtractVideoKeyframesResult | undefined>;
 
   async fetchWebPage(url: string): Promise<WebPageContent | undefined> {
     this.fetchedUrls.push(url);
@@ -293,6 +323,20 @@ export class FakeExternalToolsPort implements ExternalToolsPort {
       return this.onFetchWebPage(url);
     }
     return undefined;
+  }
+
+  get extractBilibiliKeyframes(): ExternalToolsPort["extractBilibiliKeyframes"] {
+    const handler = this.onExtractBilibiliKeyframes;
+    if (!handler) {
+      return undefined;
+    }
+    return async (
+      url: string,
+      options?: { maxFrames?: number; instruction?: string }
+    ): Promise<ExtractVideoKeyframesResult | undefined> => {
+      this.extractedKeyframeRequests.push({ url, options });
+      return handler(url, options);
+    };
   }
 }
 

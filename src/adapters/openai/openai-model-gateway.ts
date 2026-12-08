@@ -1,4 +1,6 @@
 import type {
+  AnalyzeImageInput,
+  AnalyzeImageResult,
   DigestCaptureInput,
   DigestCaptureResult,
   IntentClassificationInput,
@@ -264,7 +266,7 @@ export class OpenAIModelGateway implements ModelGateway {
   async digestCapture(
     input: DigestCaptureInput
   ): Promise<ModelResponse<DigestCaptureResult>> {
-    const promptPayload = {
+    const promptPayload: Record<string, unknown> = {
       captureId: input.captureId,
       rawText: input.rawText,
       annotations: input.annotations,
@@ -274,6 +276,18 @@ export class OpenAIModelGateway implements ModelGateway {
       profile: input.profile,
       relatedCandidates: input.relatedCandidates
     };
+    if (input.forceVisualInspection !== undefined) {
+      promptPayload.forceVisualInspection = input.forceVisualInspection;
+    }
+    if (input.reinspectionInstruction !== undefined) {
+      promptPayload.reinspectionInstruction = input.reinspectionInstruction;
+    }
+    if (input.visualFindings !== undefined) {
+      promptPayload.visualFindings = input.visualFindings;
+    }
+    if (input.extractMetadata !== undefined) {
+      promptPayload.extractMetadata = input.extractMetadata;
+    }
 
     const imageParts: OpenAIContentPart[] = [];
     for (const item of input.sourceItems) {
@@ -284,6 +298,19 @@ export class OpenAIModelGateway implements ModelGateway {
             image_url: { url: att.url, detail: "auto" }
           });
         }
+      }
+    }
+    for (const frame of input.visualKeyframes ?? []) {
+      const frameUrl =
+        frame.dataUrl ??
+        (frame.base64
+          ? `data:${frame.mimeType ?? "image/jpeg"};base64,${frame.base64}`
+          : frame.url);
+      if (frameUrl && /^(?:https?:\/\/|data:image\/)/i.test(frameUrl)) {
+        imageParts.push({
+          type: "image_url",
+          image_url: { url: frameUrl, detail: "auto" }
+        });
       }
     }
 
@@ -340,26 +367,99 @@ export class OpenAIModelGateway implements ModelGateway {
     });
   }
 
+  async analyzeImage(
+    input: AnalyzeImageInput
+  ): Promise<ModelResponse<AnalyzeImageResult>> {
+    const imageUrl =
+      input.dataUrl ??
+      (input.base64
+        ? `data:${input.mimeType ?? "image/jpeg"};base64,${input.base64}`
+        : input.imageUrl);
+    const metaText = JSON.stringify({
+      captureId: input.captureId,
+      prompt: input.prompt,
+      contextText: input.contextText,
+      annotations: input.annotations,
+      timestampSeconds: input.timestampSeconds
+    });
+    const userContent: string | OpenAIContentPart[] =
+      imageUrl && /^(?:https?:\/\/|data:image\/)/i.test(imageUrl)
+        ? [
+            { type: "text", text: metaText },
+            { type: "image_url", image_url: { url: imageUrl, detail: "high" } }
+          ]
+        : metaText;
+
+    const messages: OpenAIChatMessage[] = [
+      {
+        role: "system",
+        content: [
+          "You are Kokoro's multimodal visual analyst.",
+          "Describe strictly what is visibly shown in the image or video frame without fabricating unseen details.",
+          'Respond strictly as a JSON object: {"description":"...","keyDetails":["..."],"extractedText":"optional string"}.'
+        ].join(" ")
+      },
+      {
+        role: "user",
+        content: userContent
+      }
+    ];
+
+    return this.completeJson<AnalyzeImageResult>("main", messages, {
+      parse: (parsed, rawText) => {
+        const description =
+          typeof parsed.description === "string" && parsed.description.trim().length > 0
+            ? parsed.description.trim()
+            : rawText.trim();
+        const keyDetails = toStringArray(parsed.keyDetails);
+        const extractedText =
+          typeof parsed.extractedText === "string" && parsed.extractedText.trim().length > 0
+            ? parsed.extractedText.trim()
+            : undefined;
+        return {
+          description,
+          ...(keyDetails.length > 0 ? { keyDetails } : {}),
+          ...(extractedText ? { extractedText } : {})
+        };
+      }
+    });
+  }
+
   async replyDirective(
     input: ReplyDirectiveInput
   ): Promise<ModelResponse<ReplyDirectiveResult>> {
+    const payload: Record<string, unknown> = {
+      text: input.text,
+      recentDigestEntries: input.recentDigestEntries ?? [],
+      archiveHints: input.archiveHints ?? [],
+      profileContext: input.profileContext
+    };
+    if (input.targetDigestEntry !== undefined) {
+      payload.targetDigestEntry = input.targetDigestEntry;
+    }
+    if (input.targetCapture !== undefined) {
+      payload.targetCapture = input.targetCapture;
+    }
+    if (input.archiveMatches !== undefined) {
+      payload.archiveMatches = input.archiveMatches;
+    }
+    if (input.noArchiveMatch !== undefined) {
+      payload.noArchiveMatch = input.noArchiveMatch;
+    }
+
     const messages: OpenAIChatMessage[] = [
       {
         role: "system",
         content: [
           "You are Kokoro answering an explicit Directive from the Owner.",
-          "Be concise, helpful, and grounded in any provided digest entries or archive hints.",
+          "Be concise, helpful, and grounded in any provided digest entries, targetCapture details, or archive hints.",
+          "If noArchiveMatch is true for a historical recall question, honestly state that no matching record was found and never fabricate memories.",
           'Respond strictly as a JSON object: {"replyText":"..."}.'
         ].join(" ")
       },
       {
         role: "user",
-        content: JSON.stringify({
-          text: input.text,
-          recentDigestEntries: input.recentDigestEntries ?? [],
-          archiveHints: input.archiveHints ?? [],
-          profileContext: input.profileContext
-        })
+        content: JSON.stringify(payload)
       }
     ];
 

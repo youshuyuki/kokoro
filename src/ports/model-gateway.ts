@@ -1,12 +1,15 @@
 import type {
   AttentionSourceType,
+  CaptureExtractMetadata,
   CaptureLink,
+  CaptureRecord,
   CaptureSourceItem,
   DigestEntryPayload,
   OwnerProfile,
   RelatedCaptureCandidate,
   RelatedCaptureReference
 } from "../domain/types.js";
+import type { ExtractedKeyframe } from "./external-tools.js";
 
 export interface TokenUsage {
   inputTokens: number;
@@ -48,6 +51,11 @@ export interface DigestCaptureInput {
   profileContext?: string;
   profile?: OwnerProfile;
   relatedCandidates?: RelatedCaptureCandidate[];
+  forceVisualInspection?: boolean;
+  reinspectionInstruction?: string;
+  visualFindings?: string[];
+  visualKeyframes?: ExtractedKeyframe[];
+  extractMetadata?: CaptureExtractMetadata;
 }
 
 export interface DigestCaptureResult {
@@ -57,6 +65,26 @@ export interface DigestCaptureResult {
   tags: string[];
   worthWatching?: string;
   relatedCaptures?: RelatedCaptureReference[];
+  extractMetadata?: CaptureExtractMetadata;
+}
+
+export interface AnalyzeImageInput {
+  captureId?: string;
+  imageUrl?: string;
+  filePath?: string;
+  dataUrl?: string;
+  base64?: string;
+  mimeType?: string;
+  prompt?: string;
+  contextText?: string;
+  annotations?: string[];
+  timestampSeconds?: number;
+}
+
+export interface AnalyzeImageResult {
+  description: string;
+  keyDetails?: string[];
+  extractedText?: string;
 }
 
 export interface EvaluateRelatedCapturesInput {
@@ -101,12 +129,28 @@ export interface ExtractProfileUpdatesResult {
   candidates: ProfileUpdateCandidate[];
 }
 
+export interface ArchiveMatchSummary {
+  captureId: string;
+  title?: string;
+  originalLinks: string[];
+  summary?: string;
+  keyPoints: string[];
+  rawAnnotations: string[];
+  tags: string[];
+  createdAtMs: number;
+  score: number;
+}
+
 export interface ReplyDirectiveInput {
   text: string;
   channelId: string;
   conversationId: string;
   recentDigestEntries?: DigestEntryPayload[];
+  targetDigestEntry?: DigestEntryPayload;
+  targetCapture?: CaptureRecord & { markdownContent?: string };
   archiveHints?: string[];
+  archiveMatches?: ArchiveMatchSummary[];
+  noArchiveMatch?: boolean;
   profileContext?: string;
 }
 
@@ -154,6 +198,9 @@ export interface ModelGateway {
   replyDirective(
     input: ReplyDirectiveInput
   ): Promise<ModelResponse<ReplyDirectiveResult>>;
+  analyzeImage?(
+    input: AnalyzeImageInput
+  ): Promise<ModelResponse<AnalyzeImageResult>>;
   evaluateRelatedCaptures?(
     input: EvaluateRelatedCapturesInput
   ): Promise<ModelResponse<EvaluateRelatedCapturesResult>>;

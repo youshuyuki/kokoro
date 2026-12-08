@@ -6,6 +6,7 @@ import type {
   AttentionGateLogRecord,
   AttentionSourceType,
   CaptureDigestionStatus,
+  CaptureExtractMetadata,
   CaptureLink,
   CaptureRecord,
   CaptureSourceItem,
@@ -13,6 +14,7 @@ import type {
   ChannelTarget,
   DigestDeferredNotification,
   DigestEntryPayload,
+  DigestSnapshot,
   ExtractionQuality,
   RelatedCaptureReference,
   TaskKind,
@@ -30,6 +32,7 @@ export interface CreateCaptureParams {
   rawAnnotations: string[];
   rawText: string;
   sourceItems: CaptureSourceItem[];
+  extractMetadata?: CaptureExtractMetadata;
   markdownPath: string;
   createdAtMs: number;
 }
@@ -43,8 +46,23 @@ export interface CompleteCaptureParams {
   tags: string[];
   worthWatching?: string;
   relatedCaptures?: RelatedCaptureReference[];
+  extractMetadata?: CaptureExtractMetadata;
   markdownPath: string;
   digestedAtMs: number;
+}
+
+export interface UpdateCaptureDigestionParams {
+  captureId: string;
+  extractionQuality: ExtractionQuality;
+  title: string;
+  summary: string;
+  keyPoints: string[];
+  tags: string[];
+  worthWatching?: string;
+  relatedCaptures?: RelatedCaptureReference[];
+  extractMetadata?: CaptureExtractMetadata;
+  markdownPath: string;
+  updatedAtMs: number;
 }
 
 export interface AppendCaptureItemsParams {
@@ -162,6 +180,7 @@ interface CaptureRow {
   tags_json: string;
   worth_watching: string | null;
   related_captures_json: string;
+  extract_metadata_json: string;
   original_links_json: string;
   raw_annotations_json: string;
   raw_text: string;
@@ -238,6 +257,7 @@ export class WorkspaceDatabase {
         tags_json TEXT NOT NULL,
         worth_watching TEXT,
         related_captures_json TEXT NOT NULL DEFAULT '[]',
+        extract_metadata_json TEXT NOT NULL DEFAULT '{}',
         original_links_json TEXT NOT NULL,
         raw_annotations_json TEXT NOT NULL,
         raw_text TEXT NOT NULL,
@@ -372,6 +392,11 @@ export class WorkspaceDatabase {
     if (!columnNames.has("related_captures_json")) {
       this.db.exec(
         "ALTER TABLE captures ADD COLUMN related_captures_json TEXT NOT NULL DEFAULT '[]';"
+      );
+    }
+    if (!columnNames.has("extract_metadata_json")) {
+      this.db.exec(
+        "ALTER TABLE captures ADD COLUMN extract_metadata_json TEXT NOT NULL DEFAULT '{}';"
       );
     }
   }
@@ -568,9 +593,10 @@ export class WorkspaceDatabase {
             id, created_seq, channel_id, conversation_id, owner_id,
             digestion_status, extraction_quality, title, summary,
             key_points_json, tags_json, worth_watching, related_captures_json,
-            original_links_json, raw_annotations_json, raw_text, source_items_json,
-            markdown_path, digest_seq, created_at_ms, updated_at_ms, digested_at_ms
-          ) VALUES (?, ?, ?, ?, ?, 'digesting', 'full', NULL, NULL, '[]', '[]', NULL, '[]', ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
+            extract_metadata_json, original_links_json, raw_annotations_json,
+            raw_text, source_items_json, markdown_path, digest_seq,
+            created_at_ms, updated_at_ms, digested_at_ms
+          ) VALUES (?, ?, ?, ?, ?, 'digesting', 'full', NULL, NULL, '[]', '[]', NULL, '[]', ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
         `)
         .run(
           params.id,
@@ -578,6 +604,7 @@ export class WorkspaceDatabase {
           params.channelId,
           params.conversationId,
           params.ownerId,
+          JSON.stringify(params.extractMetadata ?? {}),
           JSON.stringify(params.originalLinks),
           JSON.stringify(params.rawAnnotations),
           params.rawText,
@@ -656,7 +683,7 @@ export class WorkspaceDatabase {
       if (!existing) {
         throw new Error(`Capture not found: ${params.captureId}`);
       }
-      const digestSeq = this.nextSequenceValue("next_digest_seq");
+      const digestSeq = existing.digestSeq ?? this.nextSequenceValue("next_digest_seq");
       this.db
         .prepare(`
           UPDATE captures
@@ -668,6 +695,7 @@ export class WorkspaceDatabase {
               tags_json = ?,
               worth_watching = ?,
               related_captures_json = ?,
+              extract_metadata_json = ?,
               markdown_path = ?,
               digest_seq = ?,
               updated_at_ms = ?,
@@ -682,10 +710,66 @@ export class WorkspaceDatabase {
           JSON.stringify(params.tags),
           params.worthWatching ?? null,
           JSON.stringify(params.relatedCaptures ?? []),
+          JSON.stringify(params.extractMetadata ?? {}),
           params.markdownPath,
           digestSeq,
           params.digestedAtMs,
           params.digestedAtMs,
+          params.captureId
+        );
+
+      const updated = this.getCaptureById(params.captureId)!;
+      this.syncFts(
+        updated.id,
+        updated.title ?? "",
+        updated.summary ?? "",
+        updated.keyPoints.join("\n"),
+        updated.rawAnnotations.join("\n"),
+        updated.rawText,
+        updated.tags.join(" ")
+      );
+      return updated;
+    });
+  }
+
+  updateCaptureDigestion(params: UpdateCaptureDigestionParams): CaptureRecord {
+    return this.runInTransaction(() => {
+      const existing = this.getCaptureById(params.captureId);
+      if (!existing) {
+        throw new Error(`Capture not found: ${params.captureId}`);
+      }
+      const digestSeq = existing.digestSeq ?? this.nextSequenceValue("next_digest_seq");
+      this.db
+        .prepare(`
+          UPDATE captures
+          SET digestion_status = 'completed',
+              extraction_quality = ?,
+              title = ?,
+              summary = ?,
+              key_points_json = ?,
+              tags_json = ?,
+              worth_watching = ?,
+              related_captures_json = ?,
+              extract_metadata_json = ?,
+              markdown_path = ?,
+              digest_seq = ?,
+              updated_at_ms = ?,
+              digested_at_ms = COALESCE(digested_at_ms, ?)
+          WHERE id = ?
+        `)
+        .run(
+          params.extractionQuality,
+          params.title,
+          params.summary,
+          JSON.stringify(params.keyPoints),
+          JSON.stringify(params.tags),
+          params.worthWatching ?? null,
+          JSON.stringify(params.relatedCaptures ?? existing.relatedCaptures),
+          JSON.stringify(params.extractMetadata ?? existing.extractMetadata ?? {}),
+          params.markdownPath,
+          digestSeq,
+          params.updatedAtMs,
+          params.updatedAtMs,
           params.captureId
         );
 
@@ -818,6 +902,103 @@ export class WorkspaceDatabase {
     });
   }
 
+  getLatestDigestSnapshot(filter?: {
+    channelId?: string;
+    conversationId?: string;
+  }): DigestSnapshot | undefined {
+    const loadEntries = (digestId: string): DigestEntryPayload[] => {
+      const itemRows = this.db
+        .prepare(
+          `SELECT snapshot_json
+           FROM digest_items
+           WHERE digest_id = ?
+           ORDER BY item_index ASC`
+        )
+        .all(digestId) as Array<{ snapshot_json: string }>;
+      return itemRows.map((item) => JSON.parse(item.snapshot_json) as DigestEntryPayload);
+    };
+
+    const matchesFilter = (row: { channel_id: string; conversation_id: string }) =>
+      (!filter?.channelId || row.channel_id === filter.channelId) &&
+      (!filter?.conversationId || row.conversation_id === filter.conversationId);
+
+    const lastDigestMeta = this.db
+      .prepare("SELECT value FROM workspace_meta WHERE key = ?")
+      .get("last_digest_id") as { value: string } | undefined;
+
+    if (lastDigestMeta?.value) {
+      const lastDigest = this.db
+        .prepare(
+          `SELECT id, channel_id, conversation_id, delivered_via, created_at_ms
+           FROM digests
+           WHERE id = ?`
+        )
+        .get(lastDigestMeta.value) as
+        | {
+            id: string;
+            channel_id: string;
+            conversation_id: string;
+            delivered_via: string;
+            created_at_ms: number;
+          }
+        | undefined;
+
+      if (
+        lastDigest &&
+        lastDigest.delivered_via !== "empty_notice" &&
+        matchesFilter(lastDigest)
+      ) {
+        const entries = loadEntries(lastDigest.id);
+        if (entries.length > 0) {
+          return {
+            digestId: lastDigest.id,
+            createdAtMs: lastDigest.created_at_ms,
+            entries
+          };
+        }
+      }
+    }
+
+    const conditions = [
+      "d.delivered_via != 'empty_notice'",
+      "EXISTS (SELECT 1 FROM digest_items di WHERE di.digest_id = d.id)"
+    ];
+    const params: string[] = [];
+    if (filter?.channelId) {
+      conditions.push("d.channel_id = ?");
+      params.push(filter.channelId);
+    }
+    if (filter?.conversationId) {
+      conditions.push("d.conversation_id = ?");
+      params.push(filter.conversationId);
+    }
+
+    const latestDigest = this.db
+      .prepare(
+        `SELECT d.id, d.created_at_ms
+         FROM digests d
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY d.created_at_ms DESC, d.rowid DESC
+         LIMIT 1`
+      )
+      .get(...params) as { id: string; created_at_ms: number } | undefined;
+
+    if (!latestDigest) {
+      return undefined;
+    }
+
+    const entries = loadEntries(latestDigest.id);
+    if (entries.length === 0) {
+      return undefined;
+    }
+
+    return {
+      digestId: latestDigest.id,
+      createdAtMs: latestDigest.created_at_ms,
+      entries
+    };
+  }
+
   recordUsage(
     operation: string,
     usage: TokenUsage,
@@ -884,6 +1065,10 @@ export class WorkspaceDatabase {
       relatedCaptures: JSON.parse(
         row.related_captures_json ?? "[]"
       ) as RelatedCaptureReference[],
+      extractMetadata: (() => {
+        const parsed = JSON.parse(row.extract_metadata_json ?? "{}") as CaptureExtractMetadata;
+        return Object.keys(parsed).length > 0 ? parsed : undefined;
+      })(),
       originalLinks: JSON.parse(row.original_links_json) as CaptureLink[],
       rawAnnotations: JSON.parse(row.raw_annotations_json) as string[],
       rawText: row.raw_text,
