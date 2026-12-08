@@ -116,7 +116,7 @@ export class NapCatChannel implements ChannelPort {
     this.onInbound = onInbound;
     this.hooks = hooks;
 
-    await this.connectOnce(true);
+    await this.connectOnce();
     if (this.hooks?.onConnected) {
       await this.hooks.onConnected();
     }
@@ -212,7 +212,7 @@ export class NapCatChannel implements ChannelPort {
     );
   }
 
-  private async connectOnce(isInitial: boolean): Promise<void> {
+  private async connectOnce(): Promise<void> {
     const socket = this.createSocket();
     this.ws = socket;
 
@@ -239,11 +239,7 @@ export class NapCatChannel implements ChannelPort {
         if (this.ws === socket) {
           this.ws = undefined;
         }
-        if (isInitial) {
-          reject(err);
-        } else {
-          reject(err);
-        }
+        reject(err);
       };
 
       socket.once("open", onOpen);
@@ -288,7 +284,7 @@ export class NapCatChannel implements ChannelPort {
       if (this.stopped) {
         return;
       }
-      void this.connectOnce(false)
+      void this.connectOnce()
         .then(async () => {
           if (!this.stopped && this.hooks?.onConnected) {
             await this.hooks.onConnected();

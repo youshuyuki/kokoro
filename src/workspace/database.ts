@@ -8,7 +8,8 @@ import type {
   CaptureSourceItem,
   ChannelInboundMessage,
   DigestEntryPayload,
-  ExtractionQuality
+  ExtractionQuality,
+  RelatedCaptureReference
 } from "../domain/types.js";
 import type { TokenUsage } from "../ports/model-gateway.js";
 
@@ -33,6 +34,7 @@ export interface CompleteCaptureParams {
   keyPoints: string[];
   tags: string[];
   worthWatching?: string;
+  relatedCaptures?: RelatedCaptureReference[];
   markdownPath: string;
   digestedAtMs: number;
 }
@@ -77,6 +79,7 @@ interface CaptureRow {
   key_points_json: string;
   tags_json: string;
   worth_watching: string | null;
+  related_captures_json: string;
   original_links_json: string;
   raw_annotations_json: string;
   raw_text: string;
@@ -152,6 +155,7 @@ export class WorkspaceDatabase {
         key_points_json TEXT NOT NULL,
         tags_json TEXT NOT NULL,
         worth_watching TEXT,
+        related_captures_json TEXT NOT NULL DEFAULT '[]',
         original_links_json TEXT NOT NULL,
         raw_annotations_json TEXT NOT NULL,
         raw_text TEXT NOT NULL,
@@ -163,13 +167,12 @@ export class WorkspaceDatabase {
         digested_at_ms INTEGER
       );
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS captures_fts USING fts5(
-        capture_id UNINDEXED,
-        title,
-        summary,
-        raw_annotations,
-        raw_text,
-        tags
+      CREATE TABLE IF NOT EXISTS capture_vectors (
+        capture_id TEXT PRIMARY KEY,
+        vector_json TEXT NOT NULL,
+        norm REAL NOT NULL,
+        doc_length INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS digests (
@@ -203,10 +206,98 @@ export class WorkspaceDatabase {
       );
     `);
 
-    this.ensureMetaDefault("next_created_seq", "0");
-    this.ensureMetaDefault("next_digest_seq", "0");
+    this.migrateCaptureColumns();
+    this.ensureTrigramFtsTable();
+
+    const maxSeqRow = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(created_seq), 0) AS max_created, COALESCE(MAX(digest_seq), 0) AS max_digest FROM captures"
+      )
+      .get() as { max_created: number; max_digest: number };
+
+    this.ensureMetaDefault("next_created_seq", String(maxSeqRow.max_created));
+    this.ensureMetaDefault("next_digest_seq", String(maxSeqRow.max_digest));
     this.ensureMetaDefault("digest_bookmark_seq", "0");
-    this.ensureMetaDefault("schema_version", "1");
+    this.db
+      .prepare("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)")
+      .run("schema_version", "2");
+  }
+
+  private migrateCaptureColumns(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(captures)")
+      .all() as Array<{ name: string }>;
+    const columnNames = new Set(columns.map((c) => c.name));
+    if (!columnNames.has("related_captures_json")) {
+      this.db.exec(
+        "ALTER TABLE captures ADD COLUMN related_captures_json TEXT NOT NULL DEFAULT '[]';"
+      );
+    }
+  }
+
+  private ensureTrigramFtsTable(): void {
+    const row = this.db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'captures_fts'"
+      )
+      .get() as { sql: string | null } | undefined;
+
+    const existingSql = row?.sql?.toLowerCase() ?? "";
+    const hasTrigram = existingSql.includes("trigram");
+    const hasKeyPoints = existingSql.includes("key_points");
+
+    if (hasTrigram && hasKeyPoints) {
+      return;
+    }
+
+    this.runInTransaction(() => {
+      if (row) {
+        this.db.exec("DROP TABLE IF EXISTS captures_fts;");
+      }
+      this.db.exec(`
+        CREATE VIRTUAL TABLE captures_fts USING fts5(
+          capture_id UNINDEXED,
+          title,
+          summary,
+          key_points,
+          raw_annotations,
+          raw_text,
+          tags,
+          tokenize='trigram'
+        );
+      `);
+
+      const existingCaptures = this.db
+        .prepare(
+          `SELECT id, title, summary, key_points_json, raw_annotations_json, raw_text, tags_json FROM captures`
+        )
+        .all() as Array<{
+        id: string;
+        title: string | null;
+        summary: string | null;
+        key_points_json: string;
+        raw_annotations_json: string;
+        raw_text: string;
+        tags_json: string;
+      }>;
+
+      for (const item of existingCaptures) {
+        const keyPoints = (JSON.parse(item.key_points_json) as string[]).join("\n");
+        const rawAnnotations = (
+          JSON.parse(item.raw_annotations_json) as string[]
+        ).join("\n");
+        const tags = (JSON.parse(item.tags_json) as string[]).join(" ");
+        this.syncFts(
+          item.id,
+          item.title ?? "",
+          item.summary ?? "",
+          keyPoints,
+          rawAnnotations,
+          item.raw_text,
+          tags
+        );
+      }
+    });
   }
 
   private ensureMetaDefault(key: string, value: string): void {
@@ -335,10 +426,10 @@ export class WorkspaceDatabase {
           INSERT INTO captures (
             id, created_seq, channel_id, conversation_id, owner_id,
             digestion_status, extraction_quality, title, summary,
-            key_points_json, tags_json, worth_watching,
+            key_points_json, tags_json, worth_watching, related_captures_json,
             original_links_json, raw_annotations_json, raw_text, source_items_json,
             markdown_path, digest_seq, created_at_ms, updated_at_ms, digested_at_ms
-          ) VALUES (?, ?, ?, ?, ?, 'digesting', 'full', NULL, NULL, '[]', '[]', NULL, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
+          ) VALUES (?, ?, ?, ?, ?, 'digesting', 'full', NULL, NULL, '[]', '[]', NULL, '[]', ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
         `)
         .run(
           params.id,
@@ -363,6 +454,7 @@ export class WorkspaceDatabase {
 
       this.syncFts(
         params.id,
+        "",
         "",
         "",
         params.rawAnnotations.join("\n"),
@@ -408,6 +500,7 @@ export class WorkspaceDatabase {
         updated.id,
         updated.title ?? "",
         updated.summary ?? "",
+        updated.keyPoints.join("\n"),
         updated.rawAnnotations.join("\n"),
         updated.rawText,
         updated.tags.join(" ")
@@ -433,6 +526,7 @@ export class WorkspaceDatabase {
               key_points_json = ?,
               tags_json = ?,
               worth_watching = ?,
+              related_captures_json = ?,
               markdown_path = ?,
               digest_seq = ?,
               updated_at_ms = ?,
@@ -446,6 +540,7 @@ export class WorkspaceDatabase {
           JSON.stringify(params.keyPoints),
           JSON.stringify(params.tags),
           params.worthWatching ?? null,
+          JSON.stringify(params.relatedCaptures ?? []),
           params.markdownPath,
           digestSeq,
           params.digestedAtMs,
@@ -458,6 +553,7 @@ export class WorkspaceDatabase {
         updated.id,
         updated.title ?? "",
         updated.summary ?? "",
+        updated.keyPoints.join("\n"),
         updated.rawAnnotations.join("\n"),
         updated.rawText,
         updated.tags.join(" ")
@@ -470,6 +566,7 @@ export class WorkspaceDatabase {
     captureId: string,
     title: string,
     summary: string,
+    keyPoints: string,
     rawAnnotations: string,
     rawText: string,
     tags: string
@@ -477,9 +574,9 @@ export class WorkspaceDatabase {
     this.db.prepare("DELETE FROM captures_fts WHERE capture_id = ?").run(captureId);
     this.db
       .prepare(
-        "INSERT INTO captures_fts (capture_id, title, summary, raw_annotations, raw_text, tags) VALUES (?, ?, ?, ?, ?, ?)"
+        "INSERT INTO captures_fts (capture_id, title, summary, key_points, raw_annotations, raw_text, tags) VALUES (?, ?, ?, ?, ?, ?, ?)"
       )
-      .run(captureId, title, summary, rawAnnotations, rawText, tags);
+      .run(captureId, title, summary, keyPoints, rawAnnotations, rawText, tags);
   }
 
   getCaptureById(captureId: string): CaptureRecord | undefined {
@@ -622,6 +719,9 @@ export class WorkspaceDatabase {
       keyPoints: JSON.parse(row.key_points_json) as string[],
       tags: JSON.parse(row.tags_json) as string[],
       worthWatching: row.worth_watching ?? undefined,
+      relatedCaptures: JSON.parse(
+        row.related_captures_json ?? "[]"
+      ) as RelatedCaptureReference[],
       originalLinks: JSON.parse(row.original_links_json) as CaptureLink[],
       rawAnnotations: JSON.parse(row.raw_annotations_json) as string[],
       rawText: row.raw_text,
@@ -632,6 +732,139 @@ export class WorkspaceDatabase {
       updatedAtMs: row.updated_at_ms,
       digestedAtMs: row.digested_at_ms ?? undefined
     };
+  }
+
+  upsertCaptureVector(
+    captureId: string,
+    vectorJson: string,
+    norm: number,
+    docLength: number,
+    updatedAtMs: number
+  ): void {
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO capture_vectors (
+          capture_id, vector_json, norm, doc_length, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(captureId, vectorJson, norm, docLength, updatedAtMs);
+  }
+
+  listCaptureVectors(): Array<{
+    captureId: string;
+    vectorJson: string;
+    norm: number;
+    docLength: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT v.capture_id, v.vector_json, v.norm, v.doc_length
+         FROM capture_vectors v
+         INNER JOIN captures c ON c.id = v.capture_id
+         WHERE c.digestion_status = 'completed'`
+      )
+      .all() as Array<{
+      capture_id: string;
+      vector_json: string;
+      norm: number;
+      doc_length: number;
+    }>;
+    return rows.map((row) => ({
+      captureId: row.capture_id,
+      vectorJson: row.vector_json,
+      norm: row.norm,
+      docLength: row.doc_length
+    }));
+  }
+
+  listCompletedCaptures(limit = 500): CaptureRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM captures
+         WHERE digestion_status = 'completed'
+         ORDER BY created_at_ms DESC, created_seq DESC
+         LIMIT ?`
+      )
+      .all(limit) as unknown as CaptureRow[];
+    return rows.map((row) => this.mapCaptureRow(row));
+  }
+
+  getCompletedCapturesByIds(ids: string[]): CaptureRecord[] {
+    if (ids.length === 0) {
+      return [];
+    }
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM captures
+         WHERE digestion_status = 'completed' AND id IN (${placeholders})`
+      )
+      .all(...ids) as unknown as CaptureRow[];
+    return rows.map((row) => this.mapCaptureRow(row));
+  }
+
+  searchCapturesFts(
+    ftsMatchExpr: string,
+    limit = 20
+  ): Array<{ captureId: string; rank: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT f.capture_id AS capture_id, bm25(captures_fts) AS rank
+         FROM captures_fts f
+         INNER JOIN captures c ON c.id = f.capture_id
+         WHERE captures_fts MATCH ? AND c.digestion_status = 'completed'
+         ORDER BY rank ASC
+         LIMIT ?`
+      )
+      .all(ftsMatchExpr, limit) as Array<{ capture_id: string; rank: number }>;
+    return rows.map((row) => ({ captureId: row.capture_id, rank: row.rank }));
+  }
+
+  searchCapturesLike(
+    terms: string[],
+    limit = 20
+  ): Array<{ captureId: string; matchCount: number }> {
+    if (terms.length === 0) {
+      return [];
+    }
+    const escapeLike = (term: string) =>
+      `%${term.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+    const conditions: string[] = [];
+    const params: string[] = [];
+    const hitExprs: string[] = [];
+
+    for (const term of terms) {
+      const pattern = escapeLike(term);
+      const expr = `(
+        COALESCE(title, '') LIKE ? ESCAPE '\\' OR
+        COALESCE(summary, '') LIKE ? ESCAPE '\\' OR
+        key_points_json LIKE ? ESCAPE '\\' OR
+        raw_annotations_json LIKE ? ESCAPE '\\' OR
+        raw_text LIKE ? ESCAPE '\\' OR
+        tags_json LIKE ? ESCAPE '\\'
+      )`;
+      conditions.push(expr);
+      hitExprs.push(`CASE WHEN ${expr} THEN 1 ELSE 0 END`);
+      for (let i = 0; i < 6; i++) {
+        params.push(pattern);
+      }
+    }
+
+    const allParams: (string | number)[] = [...params, ...params, limit];
+    const rows = this.db
+      .prepare(
+        `SELECT id AS capture_id, (${hitExprs.join(" + ")}) AS match_count
+         FROM captures
+         WHERE digestion_status = 'completed' AND (${conditions.join(" OR ")})
+         ORDER BY match_count DESC, created_at_ms DESC
+         LIMIT ?`
+      )
+      .all(...allParams) as Array<{ capture_id: string; match_count: number }>;
+
+    return rows.map((row) => ({
+      captureId: row.capture_id,
+      matchCount: row.match_count
+    }));
   }
 
   close(): void {

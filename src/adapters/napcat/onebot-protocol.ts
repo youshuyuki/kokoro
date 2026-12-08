@@ -410,6 +410,9 @@ function formatForwardEntryNodeText(entry: DigestEntryPayload): string {
     `#${entry.index}${titlePart}`,
     `原链：${entry.originalLinks.length > 0 ? entry.originalLinks.join(" | ") : "无（纯文本记录）"}`
   ];
+  if (entry.worthWatching) {
+    lines.push(`值不值得看：${entry.worthWatching}`);
+  }
   const qualityTag =
     entry.extractionQuality === "limited" ? " [提取受限，已保留原链与批注]" : "";
   lines.push(`核心摘要：${entry.summary}${qualityTag}`);
@@ -422,6 +425,21 @@ function formatForwardEntryNodeText(entry: DigestEntryPayload): string {
   lines.push(
     `原始批注：${entry.rawAnnotations.length > 0 ? entry.rawAnnotations.join(" / ") : "无"}`
   );
+  if (entry.relatedCaptures.length > 0) {
+    const relatedSummary = entry.relatedCaptures
+      .map((rel) => {
+        const prefix =
+          rel.relation === "contradiction"
+            ? "[观点冲突] "
+            : rel.relation === "continuation"
+              ? "[延伸关联] "
+              : "";
+        const label = rel.title ?? rel.captureId;
+        return `${prefix}${label}（${rel.reason}）`;
+      })
+      .join("；");
+    lines.push(`历史关联：${relatedSummary}`);
+  }
   return lines.join("\n");
 }
 

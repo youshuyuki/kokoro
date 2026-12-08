@@ -2,6 +2,7 @@ import type { ChannelInboundMessage } from "../domain/types.js";
 import type { Clock } from "../ports/clock.js";
 import type { ModelGateway } from "../ports/model-gateway.js";
 import type { WorkspaceDatabase } from "../workspace/database.js";
+import { parseProfileEditDirective } from "../workspace/profile-store.js";
 import { extractLinksFromMessage } from "./capture-digestor.js";
 
 export type ImmediateAction =
@@ -43,6 +44,12 @@ export class IntentRouter {
     }
     if (DIGEST_PULL_REGEX.test(trimmed)) {
       return { kind: "digest_pull" };
+    }
+    if (
+      !this.hasQuietCaptureOverride(trimmed) &&
+      parseProfileEditDirective(trimmed) !== undefined
+    ) {
+      return { kind: "immediate_directive", text: trimmed };
     }
     return { kind: "buffered" };
   }

@@ -14,7 +14,12 @@ import { CaptureDigestor } from "../pipeline/capture-digestor.js";
 import { InboundAggregator } from "../pipeline/inbound-aggregator.js";
 import { IntentRouter } from "../pipeline/intent-router.js";
 import { WorkspaceDatabase } from "../workspace/database.js";
+import { KnowledgeIndex } from "../workspace/knowledge-index.js";
 import { MarkdownArchive } from "../workspace/markdown-archive.js";
+import {
+  formatProfileContext,
+  ProfileStore
+} from "../workspace/profile-store.js";
 
 export interface KokoroRuntimePorts {
   channel: ChannelPort;
@@ -82,6 +87,8 @@ export function createKokoroRuntime(
 
   const db = new WorkspaceDatabase(sqlitePath);
   const archive = new MarkdownArchive(workspaceDir);
+  const profileStore = new ProfileStore(workspaceDir, ports.clock);
+  const knowledgeIndex = new KnowledgeIndex({ db, clock: ports.clock });
   const intentRouter = new IntentRouter({
     modelGateway: ports.modelGateway,
     db,
@@ -91,6 +98,8 @@ export function createKokoroRuntime(
   const digestor = new CaptureDigestor({
     db,
     archive,
+    profileStore,
+    knowledgeIndex,
     modelGateway: ports.modelGateway,
     externalTools: ports.externalTools,
     clock: ports.clock
@@ -124,10 +133,24 @@ export function createKokoroRuntime(
     if (stopped) {
       return;
     }
+
+    const profileEditResult = profileStore.applyDirectiveEdit(directiveText);
+    if (profileEditResult.matched && profileEditResult.replyText) {
+      await ports.channel.sendText(
+        toReplyTarget(sourceMessage),
+        profileEditResult.replyText
+      );
+      return;
+    }
+
+    const profileContext = formatProfileContext(profileStore.load());
+    const archiveHints = knowledgeIndex.formatArchiveHints(directiveText, 5);
     const response = await ports.modelGateway.replyDirective({
       text: directiveText,
       channelId: sourceMessage.channelId,
-      conversationId: sourceMessage.conversationId
+      conversationId: sourceMessage.conversationId,
+      archiveHints: archiveHints.length > 0 ? archiveHints : undefined,
+      profileContext
     });
     if (stopped) {
       return;
@@ -336,6 +359,9 @@ export function createKokoroRuntime(
         return;
       }
       started = true;
+      profileStore.ensureInitialized();
+      knowledgeIndex.syncMissingVectors();
+
       let starting = true;
       let connectedHookFiredDuringStart = false;
 

@@ -282,6 +282,7 @@ describe("NapCat OneBot 11 protocol contract", () => {
             summary: "轻量级端口解耦架构",
             keyPoints: ["ports", "adapters"],
             rawAnnotations: ["值得参考"],
+            relatedCaptures: [],
             extractionQuality: "full",
             createdAtMs: 1718000100000
           }
@@ -533,6 +534,7 @@ describe("NapCat OneBot 11 protocol contract", () => {
           summary: "WS 通道测试",
           keyPoints: ["要点"],
           rawAnnotations: [],
+          relatedCaptures: [],
           extractionQuality: "full",
           createdAtMs: 1718000002000
         }
@@ -657,6 +659,7 @@ describe("NapCat OneBot 11 protocol contract", () => {
           summary: "summary",
           keyPoints: [],
           rawAnnotations: [],
+          relatedCaptures: [],
           extractionQuality: "full",
           createdAtMs: 1718000100000
         }

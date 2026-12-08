@@ -1,7 +1,10 @@
 import type {
   CaptureLink,
   CaptureSourceItem,
-  DigestEntryPayload
+  DigestEntryPayload,
+  OwnerProfile,
+  RelatedCaptureCandidate,
+  RelatedCaptureReference
 } from "../domain/types.js";
 
 export interface TokenUsage {
@@ -42,6 +45,8 @@ export interface DigestCaptureInput {
   }>;
   sourceItems: CaptureSourceItem[];
   profileContext?: string;
+  profile?: OwnerProfile;
+  relatedCandidates?: RelatedCaptureCandidate[];
 }
 
 export interface DigestCaptureResult {
@@ -50,6 +55,49 @@ export interface DigestCaptureResult {
   keyPoints: string[];
   tags: string[];
   worthWatching?: string;
+  relatedCaptures?: RelatedCaptureReference[];
+}
+
+export interface EvaluateRelatedCapturesInput {
+  captureId: string;
+  title: string;
+  summary: string;
+  keyPoints: string[];
+  tags: string[];
+  annotations: string[];
+  candidates: RelatedCaptureCandidate[];
+}
+
+export interface EvaluateRelatedCapturesResult {
+  relatedCaptures: RelatedCaptureReference[];
+}
+
+export interface ProfileUpdateCandidate {
+  field: "interests" | "activeProjects" | "summaryStylePreferences";
+  action: "add";
+  value: string;
+  confidence: number;
+  reason: string;
+}
+
+export interface ExtractProfileUpdatesInput {
+  captureId: string;
+  rawText: string;
+  annotations: string[];
+  title?: string;
+  summary?: string;
+  tags: string[];
+  currentProfile: OwnerProfile;
+  recentCaptures: Array<{
+    id: string;
+    title?: string;
+    tags: string[];
+    rawAnnotations: string[];
+  }>;
+}
+
+export interface ExtractProfileUpdatesResult {
+  candidates: ProfileUpdateCandidate[];
 }
 
 export interface ReplyDirectiveInput {
@@ -58,6 +106,7 @@ export interface ReplyDirectiveInput {
   conversationId: string;
   recentDigestEntries?: DigestEntryPayload[];
   archiveHints?: string[];
+  profileContext?: string;
 }
 
 export interface ReplyDirectiveResult {
@@ -74,4 +123,10 @@ export interface ModelGateway {
   replyDirective(
     input: ReplyDirectiveInput
   ): Promise<ModelResponse<ReplyDirectiveResult>>;
+  evaluateRelatedCaptures?(
+    input: EvaluateRelatedCapturesInput
+  ): Promise<ModelResponse<EvaluateRelatedCapturesResult>>;
+  extractProfileUpdates?(
+    input: ExtractProfileUpdatesInput
+  ): Promise<ModelResponse<ExtractProfileUpdatesResult>>;
 }

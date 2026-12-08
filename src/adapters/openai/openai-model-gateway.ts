@@ -270,7 +270,9 @@ export class OpenAIModelGateway implements ModelGateway {
       annotations: input.annotations,
       links: input.links,
       extractedPages: input.extractedPages ?? [],
-      profileContext: input.profileContext
+      profileContext: input.profileContext,
+      profile: input.profile,
+      relatedCandidates: input.relatedCandidates
     };
 
     const imageParts: OpenAIContentPart[] = [];
@@ -355,7 +357,8 @@ export class OpenAIModelGateway implements ModelGateway {
         content: JSON.stringify({
           text: input.text,
           recentDigestEntries: input.recentDigestEntries ?? [],
-          archiveHints: input.archiveHints ?? []
+          archiveHints: input.archiveHints ?? [],
+          profileContext: input.profileContext
         })
       }
     ];
