@@ -142,6 +142,11 @@ export interface DigestEntryPayload {
   worthWatching?: string;
   summary: string;
   keyPoints: string[];
+  chapters?: Array<{
+    title: string;
+    startTime?: string;
+    summary?: string;
+  }>;
   rawAnnotations: string[];
   relatedCaptures: RelatedCaptureReference[];
   extractionQuality: ExtractionQuality;
