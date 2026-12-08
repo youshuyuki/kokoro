@@ -173,6 +173,16 @@ interface CaptureRow {
   digested_at_ms: number | null;
 }
 
+export interface UsageRecord {
+  id: number;
+  operation: string;
+  model?: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  createdAtMs: number;
+}
+
 export class WorkspaceDatabase {
   private readonly db: DatabaseSync;
 
@@ -827,6 +837,34 @@ export class WorkspaceDatabase {
         usage.totalTokens,
         createdAtMs
       );
+  }
+
+  listUsageRecords(): UsageRecord[] {
+    const rows = this.db
+      .prepare(`
+        SELECT id, operation, model, input_tokens, output_tokens, total_tokens, created_at_ms
+        FROM usage_records
+        ORDER BY id ASC
+      `)
+      .all() as Array<{
+      id: number;
+      operation: string;
+      model: string | null;
+      input_tokens: number;
+      output_tokens: number;
+      total_tokens: number;
+      created_at_ms: number;
+    }>;
+
+    return rows.map((row) => ({
+      id: row.id,
+      operation: row.operation,
+      model: row.model ?? undefined,
+      inputTokens: row.input_tokens,
+      outputTokens: row.output_tokens,
+      totalTokens: row.total_tokens,
+      createdAtMs: row.created_at_ms
+    }));
   }
 
   private mapCaptureRow(row: CaptureRow): CaptureRecord {
