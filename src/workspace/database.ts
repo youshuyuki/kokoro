@@ -2,14 +2,24 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  AttentionDecision,
+  AttentionGateLogRecord,
+  AttentionSourceType,
   CaptureDigestionStatus,
+  CaptureExtractMetadata,
   CaptureLink,
   CaptureRecord,
   CaptureSourceItem,
   ChannelInboundMessage,
+  ChannelTarget,
+  DigestDeferredNotification,
   DigestEntryPayload,
+  DigestSnapshot,
   ExtractionQuality,
-  RelatedCaptureReference
+  RelatedCaptureReference,
+  TaskKind,
+  TaskRecord,
+  TaskStatus
 } from "../domain/types.js";
 import type { TokenUsage } from "../ports/model-gateway.js";
 
@@ -22,6 +32,7 @@ export interface CreateCaptureParams {
   rawAnnotations: string[];
   rawText: string;
   sourceItems: CaptureSourceItem[];
+  extractMetadata?: CaptureExtractMetadata;
   markdownPath: string;
   createdAtMs: number;
 }
@@ -38,8 +49,23 @@ export interface CompleteCaptureParams {
   tags: string[];
   worthWatching?: string;
   relatedCaptures?: RelatedCaptureReference[];
+  extractMetadata?: CaptureExtractMetadata;
   markdownPath: string;
   digestedAtMs: number;
+}
+
+export interface UpdateCaptureDigestionParams {
+  captureId: string;
+  extractionQuality: ExtractionQuality;
+  title: string;
+  summary: string;
+  keyPoints: string[];
+  tags: string[];
+  worthWatching?: string;
+  relatedCaptures?: RelatedCaptureReference[];
+  extractMetadata?: CaptureExtractMetadata;
+  markdownPath: string;
+  updatedAtMs: number;
 }
 
 export interface AppendCaptureItemsParams {
@@ -67,6 +93,80 @@ export interface RecordDigestParams {
     digestSeq: number;
     snapshot: DigestEntryPayload;
   }>;
+  deferredNotificationIds?: string[];
+}
+
+export interface CreateTaskParams {
+  id: string;
+  kind: TaskKind;
+  status: TaskStatus;
+  title?: string;
+  payloadText: string;
+  sourceMessageId?: string;
+  triggerAtMs?: number;
+  target: ChannelTarget;
+  metadata?: Record<string, unknown>;
+  createdAtMs: number;
+}
+
+export interface RecordAttentionGateDecisionParams {
+  logId: string;
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  decision: AttentionDecision;
+  reason: string;
+  quietHoursActive: boolean;
+  dailyCount: number;
+  dailyBudget: number;
+  createdAtMs: number;
+  incrementDayKey?: string;
+  deferredNotification?: {
+    id: string;
+    title?: string;
+    summary: string;
+    payloadText: string;
+  };
+}
+
+interface TaskRow {
+  id: string;
+  kind: TaskKind;
+  status: TaskStatus;
+  title: string | null;
+  payload_text: string;
+  source_message_id: string | null;
+  trigger_at_ms: number | null;
+  target_json: string;
+  metadata_json: string;
+  result_text: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+  completed_at_ms: number | null;
+}
+
+interface AttentionGateLogRow {
+  id: string;
+  source_type: AttentionSourceType;
+  task_id: string | null;
+  decision: AttentionDecision;
+  reason: string;
+  quiet_hours_active: number;
+  daily_count: number;
+  daily_budget: number;
+  delivered_to_digest: number;
+  created_at_ms: number;
+}
+
+interface DeferredNotificationRow {
+  id: string;
+  log_id: string;
+  source_type: AttentionSourceType;
+  task_id: string | null;
+  title: string | null;
+  summary: string;
+  payload_text: string;
+  reason: string;
+  created_at_ms: number;
 }
 
 interface CaptureRow {
@@ -86,6 +186,7 @@ interface CaptureRow {
   tags_json: string;
   worth_watching: string | null;
   related_captures_json: string;
+  extract_metadata_json: string;
   original_links_json: string;
   raw_annotations_json: string;
   raw_text: string;
@@ -165,6 +266,7 @@ export class WorkspaceDatabase {
         tags_json TEXT NOT NULL,
         worth_watching TEXT,
         related_captures_json TEXT NOT NULL DEFAULT '[]',
+        extract_metadata_json TEXT NOT NULL DEFAULT '{}',
         original_links_json TEXT NOT NULL,
         raw_annotations_json TEXT NOT NULL,
         raw_text TEXT NOT NULL,
@@ -213,6 +315,65 @@ export class WorkspaceDatabase {
         total_tokens INTEGER NOT NULL,
         created_at_ms INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        title TEXT,
+        payload_text TEXT NOT NULL,
+        source_message_id TEXT,
+        trigger_at_ms INTEGER,
+        target_json TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        result_text TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        completed_at_ms INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_tasks_kind_status_trigger
+        ON tasks (kind, status, trigger_at_ms);
+
+      CREATE TABLE IF NOT EXISTS attention_gate_logs (
+        id TEXT PRIMARY KEY,
+        source_type TEXT NOT NULL,
+        task_id TEXT,
+        decision TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        quiet_hours_active INTEGER NOT NULL,
+        daily_count INTEGER NOT NULL,
+        daily_budget INTEGER NOT NULL,
+        delivered_to_digest INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_attention_gate_logs_created
+        ON attention_gate_logs (created_at_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS deferred_notifications (
+        id TEXT PRIMARY KEY,
+        log_id TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        task_id TEXT,
+        title TEXT,
+        summary TEXT NOT NULL,
+        payload_text TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'deferred_to_digest',
+        digest_id TEXT,
+        created_at_ms INTEGER NOT NULL,
+        delivered_at_ms INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_deferred_notifications_status
+        ON deferred_notifications (status, created_at_ms ASC);
+
+      CREATE TABLE IF NOT EXISTS daily_interrupt_counts (
+        day_key TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
     `);
 
     this.migrateCaptureColumns();
@@ -255,6 +416,11 @@ export class WorkspaceDatabase {
     if (!columnNames.has("extraction_error")) {
       this.db.exec(
         "ALTER TABLE captures ADD COLUMN extraction_error TEXT;"
+      );
+    }
+    if (!columnNames.has("extract_metadata_json")) {
+      this.db.exec(
+        "ALTER TABLE captures ADD COLUMN extract_metadata_json TEXT NOT NULL DEFAULT '{}';"
       );
     }
   }
@@ -455,9 +621,10 @@ export class WorkspaceDatabase {
             id, created_seq, channel_id, conversation_id, owner_id,
             digestion_status, extraction_quality, title, summary,
             key_points_json, tags_json, worth_watching, related_captures_json,
-            original_links_json, raw_annotations_json, raw_text, source_items_json,
-            markdown_path, digest_seq, created_at_ms, updated_at_ms, digested_at_ms
-          ) VALUES (?, ?, ?, ?, ?, 'digesting', 'full', NULL, NULL, '[]', '[]', NULL, '[]', ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
+            extract_metadata_json, original_links_json, raw_annotations_json,
+            raw_text, source_items_json, markdown_path, digest_seq,
+            created_at_ms, updated_at_ms, digested_at_ms
+          ) VALUES (?, ?, ?, ?, ?, 'digesting', 'full', NULL, NULL, '[]', '[]', NULL, '[]', ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
         `)
         .run(
           params.id,
@@ -465,6 +632,7 @@ export class WorkspaceDatabase {
           params.channelId,
           params.conversationId,
           params.ownerId,
+          JSON.stringify(params.extractMetadata ?? {}),
           JSON.stringify(params.originalLinks),
           JSON.stringify(params.rawAnnotations),
           params.rawText,
@@ -545,7 +713,7 @@ export class WorkspaceDatabase {
       if (!existing) {
         throw new Error(`Capture not found: ${params.captureId}`);
       }
-      const digestSeq = this.nextSequenceValue("next_digest_seq");
+      const digestSeq = existing.digestSeq ?? this.nextSequenceValue("next_digest_seq");
       this.db
         .prepare(`
           UPDATE captures
@@ -560,6 +728,7 @@ export class WorkspaceDatabase {
               tags_json = ?,
               worth_watching = ?,
               related_captures_json = ?,
+              extract_metadata_json = ?,
               markdown_path = ?,
               digest_seq = ?,
               updated_at_ms = ?,
@@ -577,10 +746,67 @@ export class WorkspaceDatabase {
           JSON.stringify(params.tags),
           params.worthWatching ?? null,
           JSON.stringify(params.relatedCaptures ?? []),
+          JSON.stringify(params.extractMetadata ?? {}),
           params.markdownPath,
           digestSeq,
           params.digestedAtMs,
           params.digestedAtMs,
+          params.captureId
+        );
+
+      const updated = this.getCaptureById(params.captureId)!;
+      this.syncFts(
+        updated.id,
+        updated.title ?? "",
+        updated.summary ?? "",
+        updated.keyPoints.join("\n"),
+        updated.extractedContent ?? "",
+        updated.rawAnnotations.join("\n"),
+        updated.rawText,
+        updated.tags.join(" ")
+      );
+      return updated;
+    });
+  }
+
+  updateCaptureDigestion(params: UpdateCaptureDigestionParams): CaptureRecord {
+    return this.runInTransaction(() => {
+      const existing = this.getCaptureById(params.captureId);
+      if (!existing) {
+        throw new Error(`Capture not found: ${params.captureId}`);
+      }
+      const digestSeq = existing.digestSeq ?? this.nextSequenceValue("next_digest_seq");
+      this.db
+        .prepare(`
+          UPDATE captures
+          SET digestion_status = 'completed',
+              extraction_quality = ?,
+              title = ?,
+              summary = ?,
+              key_points_json = ?,
+              tags_json = ?,
+              worth_watching = ?,
+              related_captures_json = ?,
+              extract_metadata_json = ?,
+              markdown_path = ?,
+              digest_seq = ?,
+              updated_at_ms = ?,
+              digested_at_ms = COALESCE(digested_at_ms, ?)
+          WHERE id = ?
+        `)
+        .run(
+          params.extractionQuality,
+          params.title,
+          params.summary,
+          JSON.stringify(params.keyPoints),
+          JSON.stringify(params.tags),
+          params.worthWatching ?? null,
+          JSON.stringify(params.relatedCaptures ?? existing.relatedCaptures),
+          JSON.stringify(params.extractMetadata ?? existing.extractMetadata ?? {}),
+          params.markdownPath,
+          digestSeq,
+          params.updatedAtMs,
+          params.updatedAtMs,
           params.captureId
         );
 
@@ -700,7 +926,125 @@ export class WorkspaceDatabase {
       this.db
         .prepare("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)")
         .run("last_digest_id", params.digestId);
+
+      if (params.deferredNotificationIds && params.deferredNotificationIds.length > 0) {
+        const markDeferredStmt = this.db.prepare(
+          `UPDATE deferred_notifications
+           SET status = 'delivered', digest_id = ?, delivered_at_ms = ?
+           WHERE id = ? AND status = 'deferred_to_digest'`
+        );
+        const selectLogStmt = this.db.prepare(
+          "SELECT log_id FROM deferred_notifications WHERE id = ?"
+        );
+        const markLogStmt = this.db.prepare(
+          "UPDATE attention_gate_logs SET delivered_to_digest = 1 WHERE id = ?"
+        );
+        for (const deferredId of params.deferredNotificationIds) {
+          markDeferredStmt.run(params.digestId, params.createdAtMs, deferredId);
+          const row = selectLogStmt.get(deferredId) as { log_id: string } | undefined;
+          if (row) {
+            markLogStmt.run(row.log_id);
+          }
+        }
+      }
     });
+  }
+
+  getLatestDigestSnapshot(filter?: {
+    channelId?: string;
+    conversationId?: string;
+  }): DigestSnapshot | undefined {
+    const loadEntries = (digestId: string): DigestEntryPayload[] => {
+      const itemRows = this.db
+        .prepare(
+          `SELECT snapshot_json
+           FROM digest_items
+           WHERE digest_id = ?
+           ORDER BY item_index ASC`
+        )
+        .all(digestId) as Array<{ snapshot_json: string }>;
+      return itemRows.map((item) => JSON.parse(item.snapshot_json) as DigestEntryPayload);
+    };
+
+    const matchesFilter = (row: { channel_id: string; conversation_id: string }) =>
+      (!filter?.channelId || row.channel_id === filter.channelId) &&
+      (!filter?.conversationId || row.conversation_id === filter.conversationId);
+
+    const lastDigestMeta = this.db
+      .prepare("SELECT value FROM workspace_meta WHERE key = ?")
+      .get("last_digest_id") as { value: string } | undefined;
+
+    if (lastDigestMeta?.value) {
+      const lastDigest = this.db
+        .prepare(
+          `SELECT id, channel_id, conversation_id, delivered_via, created_at_ms
+           FROM digests
+           WHERE id = ?`
+        )
+        .get(lastDigestMeta.value) as
+        | {
+            id: string;
+            channel_id: string;
+            conversation_id: string;
+            delivered_via: string;
+            created_at_ms: number;
+          }
+        | undefined;
+
+      if (
+        lastDigest &&
+        lastDigest.delivered_via !== "empty_notice" &&
+        matchesFilter(lastDigest)
+      ) {
+        const entries = loadEntries(lastDigest.id);
+        if (entries.length > 0) {
+          return {
+            digestId: lastDigest.id,
+            createdAtMs: lastDigest.created_at_ms,
+            entries
+          };
+        }
+      }
+    }
+
+    const conditions = [
+      "d.delivered_via != 'empty_notice'",
+      "EXISTS (SELECT 1 FROM digest_items di WHERE di.digest_id = d.id)"
+    ];
+    const params: string[] = [];
+    if (filter?.channelId) {
+      conditions.push("d.channel_id = ?");
+      params.push(filter.channelId);
+    }
+    if (filter?.conversationId) {
+      conditions.push("d.conversation_id = ?");
+      params.push(filter.conversationId);
+    }
+
+    const latestDigest = this.db
+      .prepare(
+        `SELECT d.id, d.created_at_ms
+         FROM digests d
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY d.created_at_ms DESC, d.rowid DESC
+         LIMIT 1`
+      )
+      .get(...params) as { id: string; created_at_ms: number } | undefined;
+
+    if (!latestDigest) {
+      return undefined;
+    }
+
+    const entries = loadEntries(latestDigest.id);
+    if (entries.length === 0) {
+      return undefined;
+    }
+
+    return {
+      digestId: latestDigest.id,
+      createdAtMs: latestDigest.created_at_ms,
+      entries
+    };
   }
 
   recordUsage(
@@ -772,6 +1116,10 @@ export class WorkspaceDatabase {
       relatedCaptures: JSON.parse(
         row.related_captures_json ?? "[]"
       ) as RelatedCaptureReference[],
+      extractMetadata: (() => {
+        const parsed = JSON.parse(row.extract_metadata_json ?? "{}") as CaptureExtractMetadata;
+        return Object.keys(parsed).length > 0 ? parsed : undefined;
+      })(),
       originalLinks: JSON.parse(row.original_links_json) as CaptureLink[],
       rawAnnotations: JSON.parse(row.raw_annotations_json) as string[],
       rawText: row.raw_text,
@@ -916,6 +1264,271 @@ export class WorkspaceDatabase {
       captureId: row.capture_id,
       matchCount: row.match_count
     }));
+  }
+
+  getLatestOwnerTarget(ownerIds: string[]): ChannelTarget | undefined {
+    if (ownerIds.length === 0) {
+      return undefined;
+    }
+    const placeholders = ownerIds.map(() => "?").join(", ");
+    const row = this.db
+      .prepare(
+        `SELECT channel_id, conversation_type, conversation_id, sender_id
+         FROM inbound_messages
+         WHERE conversation_type = 'private' AND sender_id IN (${placeholders})
+         ORDER BY timestamp_ms DESC, id DESC
+         LIMIT 1`
+      )
+      .get(...ownerIds) as
+      | {
+          channel_id: string;
+          conversation_type: string;
+          conversation_id: string;
+          sender_id: string;
+        }
+      | undefined;
+
+    if (!row) {
+      return undefined;
+    }
+    return {
+      channelId: row.channel_id,
+      conversationType: row.conversation_type,
+      conversationId: row.conversation_id,
+      recipientId: row.sender_id
+    };
+  }
+
+  createTask(params: CreateTaskParams): TaskRecord {
+    this.db
+      .prepare(
+        `INSERT INTO tasks (
+          id, kind, status, title, payload_text, source_message_id,
+          trigger_at_ms, target_json, metadata_json, result_text,
+          created_at_ms, updated_at_ms, completed_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)`
+      )
+      .run(
+        params.id,
+        params.kind,
+        params.status,
+        params.title ?? null,
+        params.payloadText,
+        params.sourceMessageId ?? null,
+        params.triggerAtMs ?? null,
+        JSON.stringify(params.target),
+        JSON.stringify(params.metadata ?? {}),
+        params.createdAtMs,
+        params.createdAtMs
+      );
+    return this.getTaskById(params.id)!;
+  }
+
+  getTaskById(taskId: string): TaskRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM tasks WHERE id = ?")
+      .get(taskId) as unknown as TaskRow | undefined;
+    return row ? this.mapTaskRow(row) : undefined;
+  }
+
+  listTasks(filter?: {
+    kind?: TaskKind;
+    status?: TaskStatus;
+    limit?: number;
+  }): TaskRecord[] {
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter?.kind) {
+      conditions.push("kind = ?");
+      params.push(filter.kind);
+    }
+    if (filter?.status) {
+      conditions.push("status = ?");
+      params.push(filter.status);
+    }
+
+    const whereClause =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const limit = filter?.limit ?? 100;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tasks ${whereClause}
+         ORDER BY created_at_ms DESC, id DESC
+         LIMIT ?`
+      )
+      .all(...params) as unknown as TaskRow[];
+    return rows.map((row) => this.mapTaskRow(row));
+  }
+
+  listScheduledReminders(): TaskRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tasks
+         WHERE kind = 'explicit_reminder' AND status = 'scheduled'
+         ORDER BY COALESCE(trigger_at_ms, 0) ASC, created_at_ms ASC`
+      )
+      .all() as unknown as TaskRow[];
+    return rows.map((row) => this.mapTaskRow(row));
+  }
+
+  markTaskCompletedIfScheduled(
+    taskId: string,
+    completedAtMs: number,
+    resultText?: string
+  ): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE tasks
+         SET status = 'completed',
+             result_text = COALESCE(?, result_text),
+             updated_at_ms = ?,
+             completed_at_ms = ?
+         WHERE id = ? AND status = 'scheduled'`
+      )
+      .run(resultText ?? null, completedAtMs, completedAtMs, taskId);
+    return Number(result.changes) > 0;
+  }
+
+  getDailyInterruptCount(dayKey: string): number {
+    const row = this.db
+      .prepare("SELECT count FROM daily_interrupt_counts WHERE day_key = ?")
+      .get(dayKey) as { count: number } | undefined;
+    return row?.count ?? 0;
+  }
+
+  recordAttentionGateDecision(
+    params: RecordAttentionGateDecisionParams
+  ): AttentionGateLogRecord {
+    return this.runInTransaction(() => {
+      if (params.incrementDayKey) {
+        this.db
+          .prepare(
+            `INSERT INTO daily_interrupt_counts (day_key, count, updated_at_ms)
+             VALUES (?, 1, ?)
+             ON CONFLICT(day_key) DO UPDATE SET
+               count = count + 1,
+               updated_at_ms = excluded.updated_at_ms`
+          )
+          .run(params.incrementDayKey, params.createdAtMs);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO attention_gate_logs (
+            id, source_type, task_id, decision, reason,
+            quiet_hours_active, daily_count, daily_budget,
+            delivered_to_digest, created_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+        )
+        .run(
+          params.logId,
+          params.sourceType,
+          params.taskId ?? null,
+          params.decision,
+          params.reason,
+          params.quietHoursActive ? 1 : 0,
+          params.dailyCount,
+          params.dailyBudget,
+          params.createdAtMs
+        );
+
+      if (params.deferredNotification) {
+        this.db
+          .prepare(
+            `INSERT INTO deferred_notifications (
+              id, log_id, source_type, task_id, title, summary, payload_text,
+              reason, status, digest_id, created_at_ms, delivered_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'deferred_to_digest', NULL, ?, NULL)`
+          )
+          .run(
+            params.deferredNotification.id,
+            params.logId,
+            params.sourceType,
+            params.taskId ?? null,
+            params.deferredNotification.title ?? null,
+            params.deferredNotification.summary,
+            params.deferredNotification.payloadText,
+            params.reason,
+            params.createdAtMs
+          );
+      }
+
+      const row = this.db
+        .prepare("SELECT * FROM attention_gate_logs WHERE id = ?")
+        .get(params.logId) as unknown as AttentionGateLogRow;
+      return this.mapAttentionGateLogRow(row);
+    });
+  }
+
+  listAttentionGateLogs(limit = 100): AttentionGateLogRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM attention_gate_logs
+         ORDER BY created_at_ms DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(limit) as unknown as AttentionGateLogRow[];
+    return rows.map((row) => this.mapAttentionGateLogRow(row));
+  }
+
+  listPendingDeferredNotifications(): DigestDeferredNotification[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, log_id, source_type, task_id, title, summary, payload_text, reason, created_at_ms
+         FROM deferred_notifications
+         WHERE status = 'deferred_to_digest'
+         ORDER BY created_at_ms ASC, rowid ASC`
+      )
+      .all() as unknown as DeferredNotificationRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      logId: row.log_id,
+      sourceType: row.source_type,
+      taskId: row.task_id ?? undefined,
+      title: row.title ?? undefined,
+      summary: row.summary,
+      payloadText: row.payload_text,
+      reason: row.reason,
+      createdAtMs: row.created_at_ms
+    }));
+  }
+
+  private mapTaskRow(row: TaskRow): TaskRecord {
+    return {
+      id: row.id,
+      kind: row.kind,
+      status: row.status,
+      title: row.title ?? undefined,
+      payloadText: row.payload_text,
+      sourceMessageId: row.source_message_id ?? undefined,
+      triggerAtMs: row.trigger_at_ms ?? undefined,
+      target: JSON.parse(row.target_json) as ChannelTarget,
+      metadata: JSON.parse(row.metadata_json ?? "{}") as Record<string, unknown>,
+      resultText: row.result_text ?? undefined,
+      createdAtMs: row.created_at_ms,
+      updatedAtMs: row.updated_at_ms,
+      completedAtMs: row.completed_at_ms ?? undefined
+    };
+  }
+
+  private mapAttentionGateLogRow(
+    row: AttentionGateLogRow
+  ): AttentionGateLogRecord {
+    return {
+      id: row.id,
+      sourceType: row.source_type,
+      taskId: row.task_id ?? undefined,
+      decision: row.decision,
+      reason: row.reason,
+      quietHoursActive: row.quiet_hours_active === 1,
+      dailyCount: row.daily_count,
+      dailyBudget: row.daily_budget,
+      deliveredToDigest: row.delivered_to_digest === 1,
+      createdAtMs: row.created_at_ms
+    };
   }
 
   close(): void {

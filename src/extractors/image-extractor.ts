@@ -114,9 +114,10 @@ export class ImageExtractor implements ContentExtractor {
       if (response.data.extractedText) {
         lines.push(`图中文本：\n${response.data.extractedText}`);
       }
-      if (response.data.keyPoints.length > 0) {
+      const keyPoints = response.data.keyPoints ?? response.data.keyDetails ?? [];
+      if (keyPoints.length > 0) {
         lines.push(
-          `视觉要点：\n${response.data.keyPoints.map((p) => `- ${p}`).join("\n")}`
+          `视觉要点：\n${keyPoints.map((p) => `- ${p}`).join("\n")}`
         );
       }
 

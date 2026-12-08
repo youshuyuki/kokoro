@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type {
+  AttentionSourceType,
   CaptureRecord,
   ChannelTarget,
+  DigestDeferredNotification,
   DigestEntryPayload,
   DigestForwardPayload,
   DigestInProgressItem
@@ -34,11 +36,44 @@ function formatInProgressFooter(items: DigestInProgressItem[]): string[] {
   return lines;
 }
 
+function formatDeferredSourceLabel(sourceType: AttentionSourceType): string {
+  switch (sourceType) {
+    case "research_result":
+      return "后台调研";
+    case "task_blocked":
+      return "待决策受阻";
+    case "high_signal_alert":
+      return "高信号提示";
+    case "explicit_reminder":
+      return "定时提醒";
+  }
+}
+
+function formatDeferredNotificationsSection(
+  items: DigestDeferredNotification[]
+): string[] {
+  if (items.length === 0) {
+    return [];
+  }
+  const lines = ["", `后台 Task 静默汇入（${items.length} 条）：`];
+  for (const item of items) {
+    const label = formatDeferredSourceLabel(item.sourceType);
+    const titlePart = item.title ? `${item.title}：` : "";
+    lines.push(`- [${label}] ${titlePart}${item.summary}`);
+  }
+  return lines;
+}
+
 function renderDigestText(
   entries: DigestEntryPayload[],
-  inProgressItems: DigestInProgressItem[]
+  inProgressItems: DigestInProgressItem[],
+  deferredNotifications: DigestDeferredNotification[]
 ): string {
-  const lines: string[] = [`Kokoro Digest（本次新增 ${entries.length} 条）`];
+  const header =
+    entries.length === 0 && deferredNotifications.length > 0
+      ? `Kokoro Digest（后台 Task 汇入 ${deferredNotifications.length} 条）`
+      : `Kokoro Digest（本次新增 ${entries.length} 条）`;
+  const lines: string[] = [header];
 
   for (const entry of entries) {
     lines.push("");
@@ -77,6 +112,7 @@ function renderDigestText(
     }
   }
 
+  lines.push(...formatDeferredNotificationsSection(deferredNotifications));
   lines.push(...formatInProgressFooter(inProgressItems));
   return lines.join("\n");
 }
@@ -101,6 +137,7 @@ export class DigestService {
     const nowMs = this.clock.now().getTime();
     const bookmarkBeforeSeq = this.db.getDigestBookmarkSeq();
     const completedCaptures = this.db.listPendingDigestCaptures(bookmarkBeforeSeq);
+    const deferredNotifications = this.db.listPendingDeferredNotifications();
     const inProgressCaptures = this.db.listInProgressCaptures();
     const inProgressItems: DigestInProgressItem[] = inProgressCaptures.map((c) => ({
       captureId: c.id,
@@ -108,7 +145,7 @@ export class DigestService {
       createdAtMs: c.createdAtMs
     }));
 
-    if (completedCaptures.length === 0) {
+    if (completedCaptures.length === 0 && deferredNotifications.length === 0) {
       const emptyLines = [
         "自上次查看以来暂时没有新的已消化内容，有新收获随时随手发过来就行。"
       ];
@@ -148,12 +185,17 @@ export class DigestService {
       createdAtMs: capture.createdAtMs
     }));
 
-    const renderedText = renderDigestText(entries, inProgressItems);
+    const renderedText = renderDigestText(
+      entries,
+      inProgressItems,
+      deferredNotifications
+    );
     const payload: DigestForwardPayload = {
       digestId,
       generatedAtMs: nowMs,
       entries,
       inProgressItems,
+      deferredNotifications,
       renderedText
     };
 
@@ -184,7 +226,8 @@ export class DigestService {
         captureId: entry.captureId,
         digestSeq: completedCaptures[idx].digestSeq!,
         snapshot: entry
-      }))
+      })),
+      deferredNotificationIds: deferredNotifications.map((item) => item.id)
     });
   }
 }

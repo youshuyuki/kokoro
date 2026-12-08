@@ -351,7 +351,7 @@ describe("Kokoro pluggable extractors and zero-loss degradation", () => {
 
     modelGateway.onAnalyzeImage = async (input) => {
       expect(input.images).toHaveLength(1);
-      expect(input.images[0].url).toBe("https://gchat.qpic.cn/gchatpic_new/error-trace.png");
+      expect(input.images?.[0]?.url).toBe("https://gchat.qpic.cn/gchatpic_new/error-trace.png");
       expect(input.annotations).toContain("排查下这个报错截图里的连接池问题");
       return {
         title: "数据库连接池 ECONNRESET 报错截图",

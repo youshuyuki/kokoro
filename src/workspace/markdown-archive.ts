@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CaptureRecord } from "../domain/types.js";
 import { extractShareCardsFromSourceItems } from "../extractors/registry.js";
@@ -29,6 +29,17 @@ export class MarkdownArchive {
     const yearMonth = formatYearMonthUtc(createdAtMs);
     const datePrefix = formatDateUtc(createdAtMs);
     return path.posix.join("captures", yearMonth, `${datePrefix}-${captureId}.md`);
+  }
+
+  readCapture(capture: CaptureRecord): string | undefined {
+    const relPath =
+      capture.markdownPath ??
+      this.computeCaptureRelativePath(capture.id, capture.createdAtMs);
+    const absolutePath = path.join(this.workspaceDir, ...relPath.split("/"));
+    if (!existsSync(absolutePath)) {
+      return undefined;
+    }
+    return readFileSync(absolutePath, "utf8");
   }
 
   writeCapture(capture: CaptureRecord): string {
@@ -101,6 +112,42 @@ export class MarkdownArchive {
         lines.push(`- ${tag}${label}：${rel.reason}`);
       }
       lines.push("");
+    }
+
+    if (capture.extractMetadata?.visualFindings && capture.extractMetadata.visualFindings.length > 0) {
+      lines.push("## 画面核实发现", "");
+      for (const finding of capture.extractMetadata.visualFindings) {
+        lines.push(`- ${finding}`);
+      }
+      lines.push("");
+    }
+
+    if (capture.extractMetadata?.chapters && capture.extractMetadata.chapters.length > 0) {
+      lines.push("## 章节拆解", "");
+      for (const chapter of capture.extractMetadata.chapters) {
+        const timePrefix = chapter.startTime ? `[${chapter.startTime}] ` : "";
+        const summaryPart = chapter.summary ? `：${chapter.summary}` : "";
+        lines.push(`- ${timePrefix}${chapter.title}${summaryPart}`);
+      }
+      lines.push("");
+    }
+
+    const transcriptText =
+      capture.extractMetadata?.transcript ??
+      capture.extractMetadata?.subtitles ??
+      capture.extractMetadata?.asrTranscript ??
+      capture.extractMetadata?.forwardTranscript;
+    if (transcriptText && transcriptText !== capture.extractedContent?.trim()) {
+      lines.push("## 字幕与转写原文", "", transcriptText, "");
+    }
+
+    if (capture.extractMetadata?.extractedPages && capture.extractMetadata.extractedPages.length > 0) {
+      lines.push("## 网页抓取详情", "");
+      for (const page of capture.extractMetadata.extractedPages) {
+        const heading = page.title ? `${page.title} (${page.url})` : page.url;
+        lines.push(`### ${heading}`, "");
+        lines.push(page.textContent ? page.textContent : `（抓取状态：${page.extractionStatus}）`, "");
+      }
     }
 
     const shareCards = extractShareCardsFromSourceItems(capture.sourceItems);

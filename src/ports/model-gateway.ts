@@ -1,5 +1,8 @@
 import type {
+  AttentionSourceType,
+  CaptureExtractMetadata,
   CaptureLink,
+  CaptureRecord,
   CaptureSourceItem,
   DigestEntryPayload,
   ExtractionQuality,
@@ -11,6 +14,7 @@ import type {
   ExtractedPageInfo,
   ShareCardMetadata
 } from "../extractors/registry.js";
+import type { ExtractedKeyframe } from "./external-tools.js";
 
 export interface TokenUsage {
   inputTokens: number;
@@ -52,6 +56,11 @@ export interface DigestCaptureInput {
   profileContext?: string;
   profile?: OwnerProfile;
   relatedCandidates?: RelatedCaptureCandidate[];
+  forceVisualInspection?: boolean;
+  reinspectionInstruction?: string;
+  visualFindings?: string[];
+  visualKeyframes?: ExtractedKeyframe[];
+  extractMetadata?: CaptureExtractMetadata;
 }
 
 export interface DigestCaptureResult {
@@ -61,6 +70,38 @@ export interface DigestCaptureResult {
   tags: string[];
   worthWatching?: string;
   relatedCaptures?: RelatedCaptureReference[];
+  extractMetadata?: CaptureExtractMetadata;
+}
+
+export interface AnalyzeImageImage {
+  url: string;
+  detail?: "low" | "high" | "auto";
+  title?: string;
+}
+
+export interface AnalyzeImageInput {
+  captureId?: string;
+  images?: AnalyzeImageImage[];
+  imageUrl?: string;
+  filePath?: string;
+  dataUrl?: string;
+  base64?: string;
+  mimeType?: string;
+  prompt?: string;
+  contextText?: string;
+  annotations?: string[];
+  rawText?: string;
+  profileContext?: string;
+  timestampSeconds?: number;
+}
+
+export interface AnalyzeImageResult {
+  title?: string;
+  description: string;
+  keyPoints?: string[];
+  keyDetails?: string[];
+  extractedText?: string;
+  tags?: string[];
 }
 
 export interface EvaluateRelatedCapturesInput {
@@ -105,12 +146,28 @@ export interface ExtractProfileUpdatesResult {
   candidates: ProfileUpdateCandidate[];
 }
 
+export interface ArchiveMatchSummary {
+  captureId: string;
+  title?: string;
+  originalLinks: string[];
+  summary?: string;
+  keyPoints: string[];
+  rawAnnotations: string[];
+  tags: string[];
+  createdAtMs: number;
+  score: number;
+}
+
 export interface ReplyDirectiveInput {
   text: string;
   channelId: string;
   conversationId: string;
   recentDigestEntries?: DigestEntryPayload[];
+  targetDigestEntry?: DigestEntryPayload;
+  targetCapture?: CaptureRecord & { markdownContent?: string };
   archiveHints?: string[];
+  archiveMatches?: ArchiveMatchSummary[];
+  noArchiveMatch?: boolean;
   profileContext?: string;
 }
 
@@ -118,26 +175,34 @@ export interface ReplyDirectiveResult {
   replyText: string;
 }
 
-export interface AnalyzeImageImage {
-  url: string;
-  detail?: "low" | "high" | "auto";
+export interface EvaluateAttentionInput {
+  sourceType: AttentionSourceType;
+  taskId?: string;
   title?: string;
-}
-
-export interface AnalyzeImageInput {
-  captureId: string;
-  images: AnalyzeImageImage[];
-  annotations: string[];
-  rawText?: string;
+  messageText: string;
+  highSignal?: boolean;
+  requiresOwnerDecision?: boolean;
   profileContext?: string;
 }
 
-export interface AnalyzeImageResult {
-  title?: string;
-  description: string;
-  extractedText?: string;
-  keyPoints: string[];
-  tags?: string[];
+export interface EvaluateAttentionResult {
+  shouldNotify: boolean;
+  urgency: "low" | "normal" | "high";
+  reason: string;
+}
+
+export interface ParseReminderInput {
+  text: string;
+  nowMs: number;
+  timezoneOffsetMinutes: number;
+  localNowText: string;
+}
+
+export interface ParseReminderResult {
+  isReminder: boolean;
+  triggerAtMs?: number;
+  reminderText?: string;
+  reason?: string;
 }
 
 export interface ModelGateway {
@@ -159,4 +224,10 @@ export interface ModelGateway {
   extractProfileUpdates?(
     input: ExtractProfileUpdatesInput
   ): Promise<ModelResponse<ExtractProfileUpdatesResult>>;
+  evaluateAttention?(
+    input: EvaluateAttentionInput
+  ): Promise<ModelResponse<EvaluateAttentionResult>>;
+  parseReminder?(
+    input: ParseReminderInput
+  ): Promise<ModelResponse<ParseReminderResult>>;
 }

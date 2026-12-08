@@ -77,6 +77,33 @@ export interface RelatedCaptureCandidate {
   createdAtMs: number;
 }
 
+export interface CaptureExtractMetadata {
+  sourceKind?: "text" | "web" | "image" | "qq_forward" | "bilibili_video" | (string & {});
+  durationSeconds?: number;
+  transcript?: string;
+  subtitles?: string;
+  asrTranscript?: string;
+  topComments?: string[];
+  chapters?: Array<{
+    title: string;
+    startTime?: string;
+    summary?: string;
+  }>;
+  visualFindings?: string[];
+  keyframeCount?: number;
+  extractedPages?: Array<{
+    url: string;
+    title?: string;
+    textContent?: string;
+    extractionStatus: "full" | "limited";
+    errorReason?: string;
+  }>;
+  forwardTranscript?: string;
+  imageDescriptions?: string[];
+  forceVisualInspectedAtMs?: number;
+  [key: string]: unknown;
+}
+
 export interface CaptureRecord {
   id: string;
   createdSeq: number;
@@ -94,6 +121,7 @@ export interface CaptureRecord {
   tags: string[];
   worthWatching?: string;
   relatedCaptures: RelatedCaptureReference[];
+  extractMetadata?: CaptureExtractMetadata;
   originalLinks: CaptureLink[];
   rawAnnotations: string[];
   rawText: string;
@@ -120,9 +148,90 @@ export interface DigestEntryPayload {
   createdAtMs: number;
 }
 
+export interface DigestSnapshot {
+  digestId: string;
+  createdAtMs: number;
+  entries: DigestEntryPayload[];
+}
+
 export interface DigestInProgressItem {
   captureId: string;
   preview: string;
+  createdAtMs: number;
+}
+
+export type AttentionSourceType =
+  | "explicit_reminder"
+  | "research_result"
+  | "task_blocked"
+  | "high_signal_alert";
+
+export type AttentionDecision = "allowed" | "suppressed";
+
+export interface AttentionGateLogRecord {
+  id: string;
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  decision: AttentionDecision;
+  reason: string;
+  quietHoursActive: boolean;
+  dailyCount: number;
+  dailyBudget: number;
+  deliveredToDigest: boolean;
+  createdAtMs: number;
+}
+
+export interface AttentionGateDecision {
+  log: AttentionGateLogRecord;
+  deliveredNow: boolean;
+  deferredNotificationId?: string;
+}
+
+export type TaskKind = "explicit_reminder" | "deep_research" | "soft_intent";
+export type TaskStatus =
+  | "scheduled"
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "decayed"
+  | "failed";
+
+export interface TaskRecord {
+  id: string;
+  kind: TaskKind;
+  status: TaskStatus;
+  title?: string;
+  payloadText: string;
+  sourceMessageId?: string;
+  triggerAtMs?: number;
+  target: ChannelTarget;
+  metadata: Record<string, unknown>;
+  resultText?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  completedAtMs?: number;
+}
+
+export interface TaskOutcomeInput {
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  title?: string;
+  summary?: string;
+  messageText: string;
+  target?: ChannelTarget;
+  highSignal?: boolean;
+  requiresOwnerDecision?: boolean;
+}
+
+export interface DigestDeferredNotification {
+  id: string;
+  logId: string;
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  title?: string;
+  summary: string;
+  payloadText: string;
+  reason: string;
   createdAtMs: number;
 }
 
@@ -131,6 +240,7 @@ export interface DigestForwardPayload {
   generatedAtMs: number;
   entries: DigestEntryPayload[];
   inProgressItems: DigestInProgressItem[];
+  deferredNotifications?: DigestDeferredNotification[];
   renderedText: string;
 }
 
@@ -161,6 +271,7 @@ export interface KokoroRuntimeOptions {
   workspaceDir?: string;
   debounceMs?: number;
   directiveConfidenceThreshold?: number;
+  timezoneOffsetMinutes?: number;
   customExtractors?: ContentExtractor[];
   maxForwardDepth?: number;
 }
@@ -169,4 +280,11 @@ export interface KokoroRuntime {
   start(): Promise<void>;
   stop(): Promise<void>;
   whenIdle(): Promise<void>;
+  submitTaskOutcome(input: TaskOutcomeInput): Promise<AttentionGateDecision>;
+  listAttentionGateLogs(limit?: number): AttentionGateLogRecord[];
+  listTasks(filter?: {
+    kind?: TaskKind;
+    status?: TaskStatus;
+    limit?: number;
+  }): TaskRecord[];
 }

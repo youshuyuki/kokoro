@@ -2,6 +2,7 @@ export * from "./adapters/napcat/napcat-channel.js";
 export * from "./adapters/napcat/onebot-protocol.js";
 export * from "./adapters/openai/openai-model-gateway.js";
 export * from "./adapters/web/http-web-fetcher.js";
+export * from "./attention/attention-gate.js";
 export * from "./domain/types.js";
 export * from "./extractors/image-extractor.js";
 export * from "./extractors/qq-forward-extractor.js";
