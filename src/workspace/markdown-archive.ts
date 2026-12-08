@@ -1,7 +1,23 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { CaptureRecord } from "../domain/types.js";
+import type { CaptureRecord, TaskRecord, TaskStepRecord } from "../domain/types.js";
 import { extractShareCardsFromSourceItems } from "../extractors/registry.js";
+import type { ResearchSourceRef, ResearchTerminationReason } from "../ports/model-gateway.js";
+
+export interface WriteResearchReportParams {
+  task: TaskRecord;
+  title: string;
+  query: string;
+  summary: string;
+  keyFindings: string[];
+  gaps: string[];
+  sources: ResearchSourceRef[];
+  terminationReason: ResearchTerminationReason;
+  isPartial: boolean;
+  stepsExecuted: number;
+  steps: TaskStepRecord[];
+  completedAtMs: number;
+}
 
 function formatYearMonthUtc(timestampMs: number): string {
   const date = new Date(timestampMs);
@@ -29,6 +45,12 @@ export class MarkdownArchive {
     const yearMonth = formatYearMonthUtc(createdAtMs);
     const datePrefix = formatDateUtc(createdAtMs);
     return path.posix.join("captures", yearMonth, `${datePrefix}-${captureId}.md`);
+  }
+
+  computeTaskRelativePath(taskId: string, createdAtMs: number): string {
+    const yearMonth = formatYearMonthUtc(createdAtMs);
+    const datePrefix = formatDateUtc(createdAtMs);
+    return path.posix.join("tasks", yearMonth, `${datePrefix}-${taskId}.md`);
   }
 
   readCapture(capture: CaptureRecord): string | undefined {
@@ -201,6 +223,84 @@ export class MarkdownArchive {
       lines.push(`- [${ts}] (${item.messageId})${replySuffix} ${item.text}`);
     }
     lines.push("");
+
+    writeFileSync(absolutePath, lines.join("\n"), "utf8");
+    return relPath;
+  }
+
+  writeResearchReport(params: WriteResearchReportParams): string {
+    const relPath = this.computeTaskRelativePath(
+      params.task.id,
+      params.task.createdAtMs
+    );
+    const absolutePath = path.join(this.workspaceDir, ...relPath.split("/"));
+    mkdirSync(path.dirname(absolutePath), { recursive: true });
+
+    const lines: string[] = [
+      "---",
+      `id: ${params.task.id}`,
+      `kind: ${params.task.kind}`,
+      `status: ${params.task.status}`,
+      `termination_reason: ${params.terminationReason}`,
+      `is_partial: ${params.isPartial ? "true" : "false"}`,
+      `steps_executed: ${params.stepsExecuted}`,
+      `created_at: ${new Date(params.task.createdAtMs).toISOString()}`,
+      `completed_at: ${new Date(params.completedAtMs).toISOString()}`,
+      `sources: ${JSON.stringify(params.sources.map((s) => s.url))}`,
+      "---",
+      "",
+      `# ${formatHeadingText(params.title)}`,
+      "",
+      "## 调研目标",
+      "",
+      params.query,
+      "",
+      "## 核心结论",
+      "",
+      params.summary,
+      ""
+    ];
+
+    if (params.keyFindings.length > 0) {
+      lines.push("## 关键发现", "");
+      for (const finding of params.keyFindings) {
+        lines.push(`- ${finding}`);
+      }
+      lines.push("");
+    }
+
+    if (params.isPartial || params.gaps.length > 0) {
+      lines.push("## 未尽之处", "");
+      if (params.gaps.length > 0) {
+        for (const gap of params.gaps) {
+          lines.push(`- ${gap}`);
+        }
+      } else {
+        lines.push(`- 调研因 ${params.terminationReason} 提前收敛，部分细节尚未充分验证。`);
+      }
+      lines.push("");
+    }
+
+    if (params.sources.length > 0) {
+      lines.push("## 参考来源", "");
+      for (const source of params.sources) {
+        lines.push(
+          source.title ? `- [${source.title}](${source.url})` : `- ${source.url}`
+        );
+      }
+      lines.push("");
+    }
+
+    if (params.steps.length > 0) {
+      lines.push("## 执行轨迹", "");
+      for (const step of params.steps) {
+        const toolLabel = step.toolName ? ` (${step.toolName})` : "";
+        lines.push(
+          `- Step ${step.stepIndex} [${step.action}${toolLabel}] (${step.outcomeStatus}, tokens=${step.tokenUsageTotal}): ${step.outputSummary}`
+        );
+      }
+      lines.push("");
+    }
 
     writeFileSync(absolutePath, lines.join("\n"), "utf8");
     return relPath;

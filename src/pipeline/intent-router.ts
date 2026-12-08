@@ -9,6 +9,8 @@ import {
   hasReminderDirectiveCue,
   parseNaturalReminder
 } from "../tasks/reminder-parser.js";
+import { parseResearchDirective } from "../tasks/research-runner.js";
+import { parseSoftIntent } from "../tasks/soft-intent-service.js";
 import { resolveTimezoneOffsetMinutes } from "../time/local-time.js";
 import type { WorkspaceDatabase } from "../workspace/database.js";
 import { parseProfileEditDirective } from "../workspace/profile-store.js";
@@ -17,6 +19,7 @@ import { extractLinksFromMessage } from "./capture-digestor.js";
 export type ImmediateAction =
   | { kind: "immediate_directive"; text: string }
   | { kind: "digest_pull" }
+  | { kind: "soft_intent"; topic: string; text: string }
   | { kind: "buffered" };
 
 const IMMEDIATE_DIRECTIVE_PREFIX_REGEX = /^[?？/]/;
@@ -84,6 +87,22 @@ export class IntentRouter {
       isImmediateHistoryRecallDirective(trimmed)
     ) {
       return { kind: "immediate_directive", text: trimmed };
+    }
+    if (
+      (message.attachments?.length ?? 0) === 0 &&
+      extractLinksFromMessage(message).length === 0 &&
+      parseResearchDirective(trimmed) !== undefined
+    ) {
+      return { kind: "immediate_directive", text: trimmed };
+    }
+    if (
+      (message.attachments?.length ?? 0) === 0 &&
+      extractLinksFromMessage(message).length === 0
+    ) {
+      const softIntent = parseSoftIntent(trimmed);
+      if (softIntent) {
+        return { kind: "soft_intent", topic: softIntent.topic, text: trimmed };
+      }
     }
     return { kind: "buffered" };
   }

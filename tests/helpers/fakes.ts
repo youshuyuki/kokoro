@@ -13,7 +13,8 @@ import type { Clock } from "../../src/ports/clock.js";
 import type {
   ExternalToolsPort,
   ExtractVideoKeyframesResult,
-  WebPageContent
+  WebPageContent,
+  WebSearchResultItem
 } from "../../src/ports/external-tools.js";
 import type {
   AnalyzeImageInput,
@@ -24,8 +25,12 @@ import type {
   IntentClassificationResult,
   ModelGateway,
   ModelResponse,
+  PlanResearchStepInput,
+  PlanResearchStepResult,
   ReplyDirectiveInput,
-  ReplyDirectiveResult
+  ReplyDirectiveResult,
+  SynthesizeResearchInput,
+  SynthesizeResearchResult
 } from "../../src/ports/model-gateway.js";
 
 interface ScheduledTimer {
@@ -267,6 +272,8 @@ export class FakeModelGateway implements ModelGateway {
   readonly digestCalls: DigestCaptureInput[] = [];
   readonly replyCalls: ReplyDirectiveInput[] = [];
   readonly analyzeImageCalls: AnalyzeImageInput[] = [];
+  readonly planResearchStepCalls: PlanResearchStepInput[] = [];
+  readonly synthesizeResearchCalls: SynthesizeResearchInput[] = [];
 
   onClassifyIntent?: (
     input: IntentClassificationInput
@@ -280,6 +287,12 @@ export class FakeModelGateway implements ModelGateway {
   onAnalyzeImage?: (
     input: AnalyzeImageInput
   ) => Promise<AnalyzeImageResult> | AnalyzeImageResult;
+  onPlanResearchStep?: (
+    input: PlanResearchStepInput
+  ) => Promise<PlanResearchStepResult> | PlanResearchStepResult;
+  onSynthesizeResearch?: (
+    input: SynthesizeResearchInput
+  ) => Promise<SynthesizeResearchResult> | SynthesizeResearchResult;
 
   get analyzeImage(): ModelGateway["analyzeImage"] {
     const handler = this.onAnalyzeImage;
@@ -292,6 +305,40 @@ export class FakeModelGateway implements ModelGateway {
       return {
         data,
         usage: { inputTokens: 120, outputTokens: 45, totalTokens: 165, model: "fake-vision" }
+      };
+    };
+  }
+
+  get planResearchStep(): ModelGateway["planResearchStep"] {
+    const handler = this.onPlanResearchStep;
+    if (!handler) {
+      return undefined;
+    }
+    return async (
+      input: PlanResearchStepInput
+    ): Promise<ModelResponse<PlanResearchStepResult>> => {
+      this.planResearchStepCalls.push(input);
+      const data = await handler(input);
+      return {
+        data,
+        usage: { inputTokens: 60, outputTokens: 25, totalTokens: 85, model: "fake-main" }
+      };
+    };
+  }
+
+  get synthesizeResearch(): ModelGateway["synthesizeResearch"] {
+    const handler = this.onSynthesizeResearch;
+    if (!handler) {
+      return undefined;
+    }
+    return async (
+      input: SynthesizeResearchInput
+    ): Promise<ModelResponse<SynthesizeResearchResult>> => {
+      this.synthesizeResearchCalls.push(input);
+      const data = await handler(input);
+      return {
+        data,
+        usage: { inputTokens: 80, outputTokens: 40, totalTokens: 120, model: "fake-main" }
       };
     };
   }
@@ -349,11 +396,13 @@ export class FakeModelGateway implements ModelGateway {
 
 export class FakeExternalToolsPort implements ExternalToolsPort {
   readonly fetchedUrls: string[] = [];
+  readonly webSearchQueries: string[] = [];
   readonly extractedKeyframeRequests: Array<{
     url: string;
     options?: { maxFrames?: number; instruction?: string };
   }> = [];
   onFetchWebPage?: (url: string) => Promise<WebPageContent | undefined>;
+  onWebSearch?: (query: string) => Promise<WebSearchResultItem[]>;
   onExtractBilibiliKeyframes?: (
     url: string,
     options?: { maxFrames?: number; instruction?: string }
@@ -365,6 +414,14 @@ export class FakeExternalToolsPort implements ExternalToolsPort {
       return this.onFetchWebPage(url);
     }
     return undefined;
+  }
+
+  async webSearch(query: string): Promise<WebSearchResultItem[]> {
+    this.webSearchQueries.push(query);
+    if (this.onWebSearch) {
+      return this.onWebSearch(query);
+    }
+    return [];
   }
 
   get extractBilibiliKeyframes(): ExternalToolsPort["extractBilibiliKeyframes"] {

@@ -342,6 +342,237 @@ describe("OpenAI-compatible tiered ModelGateway contract", () => {
     ]);
   });
 
+  test("supports OpenAI tools/tool_calls for planResearchStep and structured JSON synthesis for synthesizeResearch on main tier", async () => {
+    const routerServer = await startMockOpenAIServer(() => ({
+      status: 500,
+      body: { error: "router should not be called by research methods" }
+    }));
+
+    let mainCallCount = 0;
+    const mainServer = await startMockOpenAIServer((req) => {
+      mainCallCount += 1;
+      if (mainCallCount === 1) {
+        return {
+          body: {
+            id: "chatcmpl-res-1",
+            model: "main-research-2026",
+            choices: [
+              {
+                index: 0,
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "call_ws_1",
+                      type: "function",
+                      function: {
+                        name: "web_search",
+                        arguments: JSON.stringify({ query: "SQLite WAL concurrent writes" })
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            usage: { prompt_tokens: 180, completion_tokens: 25, total_tokens: 205 }
+          }
+        };
+      }
+
+      if (mainCallCount === 2) {
+        return {
+          body: {
+            id: "chatcmpl-res-2",
+            model: "main-research-2026",
+            choices: [
+              {
+                index: 0,
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "SQLite WAL 支持多读者单写者并发，配合 busy_timeout 可保持稳定。"
+                }
+              }
+            ],
+            usage: { prompt_tokens: 260, completion_tokens: 40, total_tokens: 300 }
+          }
+        };
+      }
+
+      return {
+        body: {
+          id: "chatcmpl-res-3",
+          model: "main-research-2026",
+          choices: [
+            {
+              index: 0,
+              finish_reason: "stop",
+              message: {
+                role: "assistant",
+                content: JSON.stringify({
+                  title: "SQLite WAL 并发稳定性调研",
+                  summary: "WAL 模式下多读者与单写者可无阻塞并发，需配置 busy_timeout 避免写锁瞬时冲突。",
+                  keyFindings: ["多读者不阻塞写者", "需设置 PRAGMA busy_timeout"],
+                  gaps: ["未实测跨网络 NFS 挂载表现"],
+                  sources: [{ title: "SQLite WAL Docs", url: "https://sqlite.org/wal.html" }],
+                  highSignal: false,
+                  requiresOwnerDecision: false
+                })
+              }
+            }
+          ],
+          usage: { prompt_tokens: 220, completion_tokens: 80, total_tokens: 300 }
+        }
+      };
+    });
+
+    const gateway = new OpenAIModelGateway({
+      router: {
+        baseUrl: routerServer.baseUrl,
+        apiKey: "router-key",
+        model: "router-mini"
+      },
+      main: {
+        baseUrl: `${mainServer.baseUrl}/v1`,
+        apiKey: "main-key",
+        model: "main-strong"
+      }
+    });
+
+    const step1 = await gateway.planResearchStep({
+      taskId: "task_r1",
+      query: "调研 SQLite WAL 并发稳定性",
+      stepIndex: 0,
+      maxSteps: 22,
+      observations: [],
+      history: []
+    });
+
+    expect(routerServer.requests).toHaveLength(0);
+    expect(mainServer.requests).toHaveLength(1);
+    expect(mainServer.requests[0].body.tool_choice).toBe("auto");
+    const tools = mainServer.requests[0].body.tools as Array<{
+      type: string;
+      function: { name: string };
+    }>;
+    expect(tools.map((t) => t.function.name)).toEqual(["web_search", "fetch_web_page"]);
+    expect(step1).toEqual({
+      data: {
+        action: "tool_calls",
+        toolCalls: [
+          {
+            id: "call_ws_1",
+            toolName: "web_search",
+            args: { query: "SQLite WAL concurrent writes" }
+          }
+        ]
+      },
+      usage: {
+        inputTokens: 180,
+        outputTokens: 25,
+        totalTokens: 205,
+        model: "main-research-2026"
+      }
+    });
+
+    const step2 = await gateway.planResearchStep({
+      taskId: "task_r1",
+      query: "调研 SQLite WAL 并发稳定性",
+      stepIndex: 1,
+      maxSteps: 22,
+      observations: [
+        {
+          stepIndex: 0,
+          toolCallId: "call_ws_1",
+          toolName: "web_search",
+          args: { query: "SQLite WAL concurrent writes" },
+          status: "ok",
+          outputSummary: "Found SQLite WAL Docs",
+          content: JSON.stringify([{ title: "SQLite WAL Docs", url: "https://sqlite.org/wal.html", snippet: "Readers do not block writers." }])
+        }
+      ],
+      history: [
+        {
+          stepIndex: 0,
+          toolCalls: step1.data.toolCalls!,
+          results: [
+            {
+              toolCallId: "call_ws_1",
+              toolName: "web_search",
+              status: "ok",
+              content: JSON.stringify([{ title: "SQLite WAL Docs", url: "https://sqlite.org/wal.html", snippet: "Readers do not block writers." }])
+            }
+          ]
+        }
+      ]
+    });
+
+    expect(mainServer.requests).toHaveLength(2);
+    const step2Messages = mainServer.requests[1].body.messages as Array<Record<string, unknown>>;
+    const assistantMsg = step2Messages.find((m) => m.role === "assistant");
+    const toolMsg = step2Messages.find((m) => m.role === "tool");
+    expect(assistantMsg?.tool_calls).toEqual([
+      {
+        id: "call_ws_1",
+        type: "function",
+        function: {
+          name: "web_search",
+          arguments: JSON.stringify({ query: "SQLite WAL concurrent writes" })
+        }
+      }
+    ]);
+    expect(toolMsg).toMatchObject({
+      role: "tool",
+      tool_call_id: "call_ws_1"
+    });
+    expect(step2.data).toMatchObject({
+      action: "finish",
+      summary: "SQLite WAL 支持多读者单写者并发，配合 busy_timeout 可保持稳定。"
+    });
+
+    const synth = await gateway.synthesizeResearch({
+      taskId: "task_r1",
+      query: "调研 SQLite WAL 并发稳定性",
+      terminationReason: "max_steps",
+      isPartial: true,
+      stepsExecuted: 2,
+      maxSteps: 2,
+      observations: [
+        {
+          stepIndex: 0,
+          toolCallId: "call_ws_1",
+          toolName: "web_search",
+          args: { query: "SQLite WAL concurrent writes" },
+          status: "ok",
+          outputSummary: "Found SQLite WAL Docs",
+          content: "Readers do not block writers."
+        }
+      ]
+    });
+
+    expect(mainServer.requests).toHaveLength(3);
+    expect(mainServer.requests[2].body.response_format).toEqual({ type: "json_object" });
+    expect(synth).toEqual({
+      data: {
+        title: "SQLite WAL 并发稳定性调研",
+        summary: "WAL 模式下多读者与单写者可无阻塞并发，需配置 busy_timeout 避免写锁瞬时冲突。",
+        keyFindings: ["多读者不阻塞写者", "需设置 PRAGMA busy_timeout"],
+        gaps: ["未实测跨网络 NFS 挂载表现"],
+        sources: [{ title: "SQLite WAL Docs", url: "https://sqlite.org/wal.html" }],
+        highSignal: false,
+        requiresOwnerDecision: false
+      },
+      usage: {
+        inputTokens: 220,
+        outputTokens: 80,
+        totalTokens: 300,
+        model: "main-research-2026"
+      }
+    });
+  });
+
   test("routes analyzeImage to main tier with Owner annotations and image_url parts, parses visual details, records TokenUsage, and throws on VLM failure", async () => {
     const routerServer = await startMockOpenAIServer(() => ({
       status: 500,
