@@ -67,6 +67,21 @@ export class MarkdownArchive {
       lines.push("");
     }
 
+    if (capture.relatedCaptures.length > 0) {
+      lines.push("## 历史关联", "");
+      for (const rel of capture.relatedCaptures) {
+        const tag =
+          rel.relation === "contradiction"
+            ? "[观点冲突] "
+            : rel.relation === "continuation"
+              ? "[延伸关联] "
+              : "";
+        const label = rel.title ? `${rel.title} (${rel.captureId})` : rel.captureId;
+        lines.push(`- ${tag}${label}：${rel.reason}`);
+      }
+      lines.push("");
+    }
+
     if (capture.originalLinks.length > 0) {
       lines.push("## 原始链接", "");
       for (const link of capture.originalLinks) {
