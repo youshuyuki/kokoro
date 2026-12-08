@@ -1,0 +1,67 @@
+services:
+  napcat:
+    image: mlikiowa/napcat-docker:latest
+    container_name: kokoro-napcat
+    restart: unless-stopped
+    environment:
+      - NAPCAT_UID=${NAPCAT_UID:-1000}
+      - NAPCAT_GID=${NAPCAT_GID:-1000}
+      - ACCOUNT=${QQ_ACCOUNT:-}
+      - WS_ENABLE=true
+      - WEBUI_TOKEN=${NAPCAT_WEBUI_TOKEN:-}
+    ports:
+      - "127.0.0.1:6099:6099"
+    volumes:
+      - ./data/napcat/config:/app/napcat/config
+      - ./data/napcat/qq:/app/.config/QQ
+    networks:
+      - kokoro-net
+
+  kokoro:
+    build: .
+    container_name: kokoro-core
+    restart: unless-stopped
+    depends_on:
+      - napcat
+    environment:
+      - KOKORO_OWNER_IDS=${KOKORO_OWNER_IDS:?KOKORO_OWNER_IDS is required}
+      - KOKORO_DATA_DIR=/app/data
+      - KOKORO_DEBOUNCE_MS=${KOKORO_DEBOUNCE_MS:-45000}
+      - KOKORO_TIMEZONE_OFFSET_MINUTES=${KOKORO_TIMEZONE_OFFSET_MINUTES:-480}
+      - KOKORO_RESEARCH_MAX_STEPS=${KOKORO_RESEARCH_MAX_STEPS:-22}
+      - KOKORO_RESEARCH_REPEAT_FAILURE_LIMIT=${KOKORO_RESEARCH_REPEAT_FAILURE_LIMIT:-3}
+      - KOKORO_DAILY_TOKEN_BUDGET=${KOKORO_DAILY_TOKEN_BUDGET:-}
+      - KOKORO_SOFT_INTENT_DECAY_MS=${KOKORO_SOFT_INTENT_DECAY_MS:-}
+      - KOKORO_WEB_SEARCH_URL=${KOKORO_WEB_SEARCH_URL:-}
+      - KOKORO_WEB_SEARCH_API_KEY=${KOKORO_WEB_SEARCH_API_KEY:-}
+      - ONEBOT_WS_URL=ws://napcat:3001
+      - ONEBOT_ACCESS_TOKEN=${ONEBOT_ACCESS_TOKEN:-}
+      - ONEBOT_SELF_ID=${ONEBOT_SELF_ID:-}
+      - ONEBOT_CHANNEL_ID=${ONEBOT_CHANNEL_ID:-qq-napcat}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - KOKORO_ROUTER_BASE_URL=${KOKORO_ROUTER_BASE_URL:-}
+      - KOKORO_ROUTER_API_KEY=${KOKORO_ROUTER_API_KEY:-}
+      - KOKORO_ROUTER_MODEL=${KOKORO_ROUTER_MODEL:-gpt-4o-mini}
+      - KOKORO_MAIN_BASE_URL=${KOKORO_MAIN_BASE_URL:-}
+      - KOKORO_MAIN_API_KEY=${KOKORO_MAIN_API_KEY:-}
+      - KOKORO_MAIN_MODEL=${KOKORO_MAIN_MODEL:-gpt-4o}
+      - KOKORO_ASR_BASE_URL=${KOKORO_ASR_BASE_URL:-}
+      - KOKORO_ASR_API_KEY=${KOKORO_ASR_API_KEY:-}
+      - KOKORO_ASR_MODEL=${KOKORO_ASR_MODEL:-}
+      - KOKORO_BILIBILI_COOKIES_FILE=${KOKORO_BILIBILI_COOKIES_FILE:-}
+      - KOKORO_YTDLP_TIMEOUT_MS=${KOKORO_YTDLP_TIMEOUT_MS:-}
+      - KOKORO_YTDLP_TEMP_DIR=${KOKORO_YTDLP_TEMP_DIR:-}
+      - KOKORO_WEB_ENABLED=${KOKORO_WEB_ENABLED:-true}
+      - KOKORO_WEB_HOST=0.0.0.0
+      - KOKORO_WEB_PORT=${KOKORO_WEB_PORT:-3210}
+    ports:
+      - "127.0.0.1:${KOKORO_WEB_PORT:-3210}:${KOKORO_WEB_PORT:-3210}"
+    volumes:
+      - ./data/kokoro:/app/data
+    networks:
+      - kokoro-net
+
+networks:
+  kokoro-net:
+    driver: bridge
