@@ -1,0 +1,16 @@
+node_modules
+dist
+data
+.git
+.gitignore
+.env
+.env.*
+tests
+.scratch
+docs
+*.db
+*.db-shm
+*.db-wal
+*.log
+.DS_Store
+Thumbs.db

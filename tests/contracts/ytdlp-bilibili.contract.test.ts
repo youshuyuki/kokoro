@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import {
@@ -584,5 +585,67 @@ describe("yt-dlp / Bilibili parser contract", () => {
     // Aggregated usage across Map + Reduce calls
     expect(result.usage.totalTokens).toBeGreaterThanOrEqual(250 * 2 + 380);
     expect(result.usage.model).toBe("main-podcast-model");
+  });
+
+  test("YtdlpBilibiliTools keeps audio and keyframe temp directories strictly inside configured tempDir and cleans them up", async () => {
+    const customTempRoot = mkdtempSync(path.join(tmpdir(), "kokoro-ytdlp-data-tmp-"));
+    cleanups.push(async () => {
+      rmSync(customTempRoot, { recursive: true, force: true });
+    });
+
+    const outputTemplates: string[] = [];
+    const ytdlpInvocations: string[][] = [];
+    const tools = createYtdlpExternalTools({
+      ytdlpPath: "/usr/local/bin/yt-dlp",
+      ffmpegPath: "/usr/local/bin/ffmpeg",
+      tempDir: customTempRoot,
+      execCommand: async (command, args) => {
+        if (command === "/usr/local/bin/yt-dlp") {
+          ytdlpInvocations.push(args);
+        }
+        if (args.includes("--extract-audio")) {
+          const outIdx = args.indexOf("-o");
+          const template = args[outIdx + 1];
+          outputTemplates.push(template);
+          const outDir = path.dirname(template);
+          mkdirSync(outDir, { recursive: true });
+          writeFileSync(path.join(outDir, "BV1Temp.mp3"), Buffer.from("ID3"));
+          return { stdout: "", stderr: "" };
+        }
+        if (command === "/usr/local/bin/yt-dlp") {
+          const outIdx = args.indexOf("-o");
+          const template = args[outIdx + 1];
+          outputTemplates.push(template);
+          const outDir = path.dirname(template);
+          mkdirSync(outDir, { recursive: true });
+          writeFileSync(path.join(outDir, "video.mp4"), Buffer.from("mp4"));
+          return { stdout: "", stderr: "" };
+        }
+        if (command === "/usr/local/bin/ffmpeg") {
+          const framePath = args.at(-1)!;
+          mkdirSync(path.dirname(framePath), { recursive: true });
+          writeFileSync(framePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+          return { stdout: "", stderr: "" };
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      }
+    });
+
+    const audio = await tools.extractBilibiliAudio!("https://www.bilibili.com/video/BV1Temp");
+    expect(audio?.extractionStatus).toBe("full");
+    expect(path.dirname(path.dirname(audio!.filePath!))).toBe(customTempRoot);
+    expect(existsSync(audio!.filePath!)).toBe(true);
+    await audio?.cleanup?.();
+    expect(readdirSync(customTempRoot)).toEqual([]);
+
+    const keyframes = await tools.extractBilibiliKeyframes!(
+      "https://www.bilibili.com/video/BV1Temp",
+      { maxFrames: 1, durationSeconds: 30 }
+    );
+    expect(keyframes?.extractionStatus).toBe("full");
+    expect(outputTemplates.every((tpl) => tpl.startsWith(customTempRoot))).toBe(true);
+    expect(ytdlpInvocations.length).toBeGreaterThanOrEqual(2);
+    expect(ytdlpInvocations.every((args) => args.includes("--no-cache-dir"))).toBe(true);
+    expect(readdirSync(customTempRoot)).toEqual([]);
   });
 });

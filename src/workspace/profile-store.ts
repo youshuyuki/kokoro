@@ -240,7 +240,13 @@ function isPlaceholderLine(line: string): boolean {
   if (cleaned.startsWith("<!--") || cleaned.startsWith(">")) {
     return true;
   }
-  return /^[（(]?\s*(?:暂无|无|none|empty)/i.test(cleaned);
+  if (cleaned === EMPTY_PLACEHOLDER) {
+    return true;
+  }
+  return (
+    /^[（(]\s*(?:暂无|无|none|empty)(?:[，,。.：:\s][^）)]*)?[）)]$/i.test(cleaned) ||
+    /^(?:暂无|无|none|empty)(?:[，,。.：:\s]|$)/i.test(cleaned)
+  );
 }
 
 function parseListItems(lines: string[]): string[] {
