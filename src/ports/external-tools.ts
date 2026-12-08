@@ -14,6 +14,23 @@ export interface VideoMetadata {
   extractionStatus: "full" | "limited";
 }
 
+export interface ExtractedKeyframe {
+  timestampSeconds?: number;
+  url?: string;
+  filePath?: string;
+  dataUrl?: string;
+  base64?: string;
+  mimeType?: string;
+  caption?: string;
+}
+
+export interface ExtractVideoKeyframesResult {
+  url: string;
+  frames: ExtractedKeyframe[];
+  extractionStatus: "full" | "limited";
+  errorReason?: string;
+}
+
 export interface WebSearchResultItem {
   title: string;
   url: string;
@@ -23,6 +40,10 @@ export interface WebSearchResultItem {
 export interface ExternalToolsPort {
   fetchWebPage?(url: string): Promise<WebPageContent | undefined>;
   probeVideoMetadata?(url: string): Promise<VideoMetadata | undefined>;
+  extractBilibiliKeyframes?(
+    url: string,
+    options?: { maxFrames?: number; instruction?: string }
+  ): Promise<ExtractVideoKeyframesResult | undefined>;
   webSearch?(query: string): Promise<WebSearchResultItem[]>;
 }
 

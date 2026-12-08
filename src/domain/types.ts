@@ -75,6 +75,33 @@ export interface RelatedCaptureCandidate {
   createdAtMs: number;
 }
 
+export interface CaptureExtractMetadata {
+  sourceKind?: "text" | "web" | "image" | "qq_forward" | "bilibili_video" | (string & {});
+  durationSeconds?: number;
+  transcript?: string;
+  subtitles?: string;
+  asrTranscript?: string;
+  topComments?: string[];
+  chapters?: Array<{
+    title: string;
+    startTime?: string;
+    summary?: string;
+  }>;
+  visualFindings?: string[];
+  keyframeCount?: number;
+  extractedPages?: Array<{
+    url: string;
+    title?: string;
+    textContent?: string;
+    extractionStatus: "full" | "limited";
+    errorReason?: string;
+  }>;
+  forwardTranscript?: string;
+  imageDescriptions?: string[];
+  forceVisualInspectedAtMs?: number;
+  [key: string]: unknown;
+}
+
 export interface CaptureRecord {
   id: string;
   createdSeq: number;
@@ -89,6 +116,7 @@ export interface CaptureRecord {
   tags: string[];
   worthWatching?: string;
   relatedCaptures: RelatedCaptureReference[];
+  extractMetadata?: CaptureExtractMetadata;
   originalLinks: CaptureLink[];
   rawAnnotations: string[];
   rawText: string;
@@ -112,6 +140,12 @@ export interface DigestEntryPayload {
   relatedCaptures: RelatedCaptureReference[];
   extractionQuality: ExtractionQuality;
   createdAtMs: number;
+}
+
+export interface DigestSnapshot {
+  digestId: string;
+  createdAtMs: number;
+  entries: DigestEntryPayload[];
 }
 
 export interface DigestInProgressItem {

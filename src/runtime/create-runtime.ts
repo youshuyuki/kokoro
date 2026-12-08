@@ -9,6 +9,7 @@ import type { ChannelPort } from "../ports/channel.js";
 import type { Clock } from "../ports/clock.js";
 import type { ExternalToolsPort } from "../ports/external-tools.js";
 import type { ModelGateway } from "../ports/model-gateway.js";
+import { DirectiveHandler } from "../directives/directive-handler.js";
 import { DigestService } from "../digest/digest-service.js";
 import { CaptureDigestor } from "../pipeline/capture-digestor.js";
 import { InboundAggregator } from "../pipeline/inbound-aggregator.js";
@@ -16,10 +17,7 @@ import { IntentRouter } from "../pipeline/intent-router.js";
 import { WorkspaceDatabase } from "../workspace/database.js";
 import { KnowledgeIndex } from "../workspace/knowledge-index.js";
 import { MarkdownArchive } from "../workspace/markdown-archive.js";
-import {
-  formatProfileContext,
-  ProfileStore
-} from "../workspace/profile-store.js";
+import { ProfileStore } from "../workspace/profile-store.js";
 
 export interface KokoroRuntimePorts {
   channel: ChannelPort;
@@ -114,6 +112,18 @@ export function createKokoroRuntime(
   let started = false;
   let stopped = false;
 
+  const directiveHandler = new DirectiveHandler({
+    db,
+    archive,
+    profileStore,
+    knowledgeIndex,
+    captureDigestor: digestor,
+    channel: ports.channel,
+    modelGateway: ports.modelGateway,
+    clock: ports.clock,
+    isStopped: () => stopped
+  });
+
   function toReplyTarget(message: ChannelInboundMessage): ChannelTarget {
     return {
       channelId: message.channelId,
@@ -127,33 +137,7 @@ export function createKokoroRuntime(
     sourceMessage: ChannelInboundMessage,
     directiveText: string
   ): Promise<void> {
-    if (stopped) {
-      return;
-    }
-
-    const profileEditResult = profileStore.applyDirectiveEdit(directiveText);
-    if (profileEditResult.matched && profileEditResult.replyText) {
-      await ports.channel.sendText(
-        toReplyTarget(sourceMessage),
-        profileEditResult.replyText
-      );
-      return;
-    }
-
-    const profileContext = formatProfileContext(profileStore.load());
-    const archiveHints = knowledgeIndex.formatArchiveHints(directiveText, 5);
-    const response = await ports.modelGateway.replyDirective({
-      text: directiveText,
-      channelId: sourceMessage.channelId,
-      conversationId: sourceMessage.conversationId,
-      archiveHints: archiveHints.length > 0 ? archiveHints : undefined,
-      profileContext
-    });
-    if (stopped) {
-      return;
-    }
-    db.recordUsage("replyDirective", response.usage, ports.clock.now().getTime());
-    await ports.channel.sendText(toReplyTarget(sourceMessage), response.data.replyText);
+    await directiveHandler.handle(sourceMessage, directiveText);
   }
 
   function trackTask(promise: Promise<void>): Promise<void> {

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type {
+  CaptureExtractMetadata,
   CaptureLink,
   CaptureRecord,
   CaptureSourceItem,
@@ -10,7 +11,11 @@ import type {
   RelatedCaptureReference
 } from "../domain/types.js";
 import type { Clock } from "../ports/clock.js";
-import type { ExternalToolsPort, WebPageContent } from "../ports/external-tools.js";
+import type {
+  ExternalToolsPort,
+  ExtractedKeyframe,
+  WebPageContent
+} from "../ports/external-tools.js";
 import type {
   ModelGateway,
   ProfileUpdateCandidate
@@ -186,6 +191,32 @@ function deriveFallbackWorthWatching(
     return `值得看（${reasons.join("；")}）`;
   }
   return "一般（暂未直接命中当前关注领域或项目）";
+}
+
+export interface VisualRedigestionResult {
+  status: "updated" | "unavailable" | "failed" | "no_visual_source";
+  capture: CaptureRecord;
+  visualFindings: string[];
+  errorReason?: string;
+}
+
+function formatSecondsLabel(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function collectImageSources(capture: CaptureRecord): Array<{ url?: string; title?: string }> {
+  const images: Array<{ url?: string; title?: string }> = [];
+  for (const item of capture.sourceItems) {
+    for (const att of item.attachments ?? []) {
+      if (att.kind === "image" && att.url) {
+        images.push({ url: att.url, title: att.title });
+      }
+    }
+  }
+  return images;
 }
 
 export class CaptureDigestor {
@@ -370,6 +401,7 @@ export class CaptureDigestor {
     let tags: string[] = [];
     let worthWatching: string | undefined;
     let modelProvidedRelations: RelatedCaptureReference[] | undefined;
+    let modelProvidedMetadata: CaptureExtractMetadata | undefined;
 
     const liveProfile = this.profileStore.load();
     const profileContext = formatProfileContext(liveProfile);
@@ -398,7 +430,8 @@ export class CaptureDigestor {
         profileContext,
         profile: liveProfile,
         relatedCandidates:
-          preRelatedCandidates.length > 0 ? preRelatedCandidates : undefined
+          preRelatedCandidates.length > 0 ? preRelatedCandidates : undefined,
+        extractMetadata: latest.extractMetadata
       });
 
       if (this.isStopped) {
@@ -411,6 +444,7 @@ export class CaptureDigestor {
       keyPoints = response.data.keyPoints ?? keyPoints;
       tags = response.data.tags ?? [];
       modelProvidedRelations = response.data.relatedCaptures;
+      modelProvidedMetadata = response.data.extractMetadata;
       worthWatching =
         response.data.worthWatching ??
         deriveFallbackWorthWatching(
@@ -464,6 +498,17 @@ export class CaptureDigestor {
       latest.markdownPath ??
       this.archive.computeCaptureRelativePath(latest.id, latest.createdAtMs);
 
+    const mergedExtractMetadata: CaptureExtractMetadata | undefined = (() => {
+      const merged: CaptureExtractMetadata = {
+        ...(latest.extractMetadata ?? {}),
+        ...(modelProvidedMetadata ?? {})
+      };
+      if (extractedPages.length > 0) {
+        merged.extractedPages = extractedPages;
+      }
+      return Object.keys(merged).length > 0 ? merged : undefined;
+    })();
+
     const completed = this.db.completeCapture({
       captureId: latest.id,
       extractionQuality,
@@ -473,6 +518,7 @@ export class CaptureDigestor {
       tags,
       worthWatching,
       relatedCaptures,
+      extractMetadata: mergedExtractMetadata,
       markdownPath,
       digestedAtMs: this.clock.now().getTime()
     });
@@ -483,6 +529,294 @@ export class CaptureDigestor {
       await this.maybeApplyCautiousProfileUpdates(completed, liveProfile);
     }
     return completed;
+  }
+
+  async redigestCaptureWithVision(
+    captureId: string,
+    instruction?: string
+  ): Promise<VisualRedigestionResult | undefined> {
+    if (this.isStopped) {
+      return undefined;
+    }
+    const capture = this.db.getCaptureById(captureId);
+    if (!capture) {
+      return undefined;
+    }
+
+    const bilibiliLinks = capture.originalLinks.filter((l) =>
+      /(?:bilibili\.com|b23\.tv)/i.test(l.url)
+    );
+    const otherLinks = capture.originalLinks.filter(
+      (l) => !/(?:bilibili\.com|b23\.tv)/i.test(l.url)
+    );
+    const candidateLinks = [...bilibiliLinks, ...otherLinks];
+    const imageSources = collectImageSources(capture);
+
+    if (candidateLinks.length === 0 && imageSources.length === 0) {
+      return {
+        status: "no_visual_source",
+        capture,
+        visualFindings: [],
+        errorReason: "该条目为纯文本记录，不包含视频链接或图片附件"
+      };
+    }
+
+    const frames: ExtractedKeyframe[] = [];
+    const visualFindings: string[] = [];
+    let extractionAttempted = false;
+    let failureReason: string | undefined;
+
+    if (candidateLinks.length > 0 && this.externalTools.extractBilibiliKeyframes) {
+      extractionAttempted = true;
+      for (const link of candidateLinks) {
+        try {
+          const result = await this.externalTools.extractBilibiliKeyframes(link.url, {
+            instruction
+          });
+          if (this.isStopped) {
+            return undefined;
+          }
+          if (result && result.frames.length > 0) {
+            frames.push(...result.frames);
+            break;
+          }
+          if (result?.errorReason) {
+            failureReason = result.errorReason;
+          }
+        } catch (err) {
+          failureReason = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    if (frames.length > 0) {
+      if (this.modelGateway.analyzeImage) {
+        const contextText = [
+          capture.title,
+          capture.summary,
+          ...capture.rawAnnotations
+        ]
+          .filter(Boolean)
+          .join("\n");
+        for (const frame of frames.slice(0, 8)) {
+          try {
+            const analysis = await this.modelGateway.analyzeImage({
+              captureId: capture.id,
+              imageUrl: frame.url,
+              filePath: frame.filePath,
+              dataUrl: frame.dataUrl,
+              base64: frame.base64,
+              mimeType: frame.mimeType,
+              prompt: instruction,
+              contextText,
+              annotations: capture.rawAnnotations,
+              timestampSeconds: frame.timestampSeconds
+            });
+            if (this.isStopped) {
+              return undefined;
+            }
+            this.db.recordUsage(
+              "analyzeImage",
+              analysis.usage,
+              this.clock.now().getTime()
+            );
+            const tsPrefix =
+              frame.timestampSeconds !== undefined
+                ? `[${formatSecondsLabel(frame.timestampSeconds)}] `
+                : "";
+            const parts = [
+              analysis.data.description,
+              ...(analysis.data.keyDetails ?? []),
+              analysis.data.extractedText
+                ? `画面文字：${analysis.data.extractedText}`
+                : ""
+            ].filter(Boolean);
+            if (parts.length > 0) {
+              visualFindings.push(`${tsPrefix}${parts.join("；")}`);
+            }
+          } catch (err) {
+            failureReason = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      if (visualFindings.length === 0) {
+        for (const frame of frames) {
+          if (frame.caption) {
+            const tsPrefix =
+              frame.timestampSeconds !== undefined
+                ? `[${formatSecondsLabel(frame.timestampSeconds)}] `
+                : "";
+            visualFindings.push(`${tsPrefix}${frame.caption}`);
+          }
+        }
+      }
+    }
+
+    if (imageSources.length > 0 && this.modelGateway.analyzeImage) {
+      extractionAttempted = true;
+      for (const img of imageSources.slice(0, 6)) {
+        try {
+          const analysis = await this.modelGateway.analyzeImage({
+            captureId: capture.id,
+            imageUrl: img.url,
+            prompt: instruction,
+            contextText: [capture.title, capture.summary, ...capture.rawAnnotations]
+              .filter(Boolean)
+              .join("\n"),
+            annotations: capture.rawAnnotations
+          });
+          if (this.isStopped) {
+            return undefined;
+          }
+          this.db.recordUsage(
+            "analyzeImage",
+            analysis.usage,
+            this.clock.now().getTime()
+          );
+          const parts = [
+            analysis.data.description,
+            ...(analysis.data.keyDetails ?? []),
+            analysis.data.extractedText
+              ? `画面文字：${analysis.data.extractedText}`
+              : ""
+          ].filter(Boolean);
+          if (parts.length > 0) {
+            visualFindings.push(parts.join("；"));
+          }
+        } catch (err) {
+          failureReason = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    if (frames.length === 0 && visualFindings.length === 0) {
+      if (!extractionAttempted) {
+        return {
+          status: "unavailable",
+          capture,
+          visualFindings: [],
+          errorReason: "当前未接入视频关键帧提取或图像视觉分析工具"
+        };
+      }
+      return {
+        status: "failed",
+        capture,
+        visualFindings: [],
+        errorReason: failureReason ?? "未能提取到可用于画面分析的关键帧"
+      };
+    }
+
+    if (
+      frames.length > 0 &&
+      this.modelGateway.analyzeImage &&
+      visualFindings.length === 0 &&
+      failureReason
+    ) {
+      return {
+        status: "failed",
+        capture,
+        visualFindings: [],
+        errorReason: `视觉模型分析失败：${failureReason}`
+      };
+    }
+
+    const nowMs = this.clock.now().getTime();
+    const liveProfile = this.profileStore.load();
+    const profileContext = formatProfileContext(liveProfile);
+    const nextMetadataBase: CaptureExtractMetadata = {
+      ...(capture.extractMetadata ?? {}),
+      visualFindings:
+        visualFindings.length > 0
+          ? visualFindings
+          : capture.extractMetadata?.visualFindings,
+      keyframeCount: frames.length > 0 ? frames.length : capture.extractMetadata?.keyframeCount,
+      forceVisualInspectedAtMs: nowMs
+    };
+
+    let title = capture.title ?? "Untitled Capture";
+    let summary = capture.summary ?? capture.rawText;
+    let keyPoints = [...capture.keyPoints];
+    let tags = [...capture.tags];
+    let worthWatching = capture.worthWatching;
+    let finalMetadata = nextMetadataBase;
+
+    try {
+      const response = await this.modelGateway.digestCapture({
+        captureId: capture.id,
+        rawText: capture.rawText,
+        annotations: capture.rawAnnotations,
+        links: capture.originalLinks,
+        extractedPages: capture.extractMetadata?.extractedPages,
+        sourceItems: capture.sourceItems,
+        profileContext,
+        profile: liveProfile,
+        forceVisualInspection: true,
+        reinspectionInstruction: instruction,
+        visualFindings: visualFindings.length > 0 ? visualFindings : undefined,
+        visualKeyframes: frames.length > 0 ? frames : undefined,
+        extractMetadata: nextMetadataBase
+      });
+      if (this.isStopped) {
+        return undefined;
+      }
+      this.db.recordUsage("digestCapture", response.usage, this.clock.now().getTime());
+
+      title = response.data.title || title;
+      summary = response.data.summary || summary;
+      keyPoints = response.data.keyPoints ?? keyPoints;
+      tags = response.data.tags ?? tags;
+      worthWatching = response.data.worthWatching ?? worthWatching;
+      if (response.data.extractMetadata) {
+        finalMetadata = {
+          ...nextMetadataBase,
+          ...response.data.extractMetadata,
+          visualFindings:
+            response.data.extractMetadata.visualFindings ?? nextMetadataBase.visualFindings
+        };
+      }
+    } catch (err) {
+      if (this.isStopped) {
+        return undefined;
+      }
+      if (visualFindings.length === 0) {
+        return {
+          status: "failed",
+          capture,
+          visualFindings: [],
+          errorReason: err instanceof Error ? err.message : String(err)
+        };
+      }
+      summary = `画面复核补充：${visualFindings.join("；")}${summary ? `\n原摘要：${summary}` : ""}`;
+      keyPoints = [...visualFindings, ...keyPoints];
+    }
+
+    const markdownPath =
+      capture.markdownPath ??
+      this.archive.computeCaptureRelativePath(capture.id, capture.createdAtMs);
+
+    const updated = this.db.updateCaptureDigestion({
+      captureId: capture.id,
+      extractionQuality: "full",
+      title,
+      summary,
+      keyPoints,
+      tags,
+      worthWatching,
+      relatedCaptures: capture.relatedCaptures,
+      extractMetadata: finalMetadata,
+      markdownPath,
+      updatedAtMs: nowMs
+    });
+
+    this.knowledgeIndex.indexCapture(updated);
+    this.archive.writeCapture(updated);
+
+    return {
+      status: "updated",
+      capture: updated,
+      visualFindings
+    };
   }
 
   private async maybeApplyCautiousProfileUpdates(
