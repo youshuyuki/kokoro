@@ -1,3 +1,5 @@
+import type { ContentExtractor } from "../extractors/registry.js";
+
 export type ConversationType = "private" | "group" | (string & {});
 
 export type ChannelMessageSegment =
@@ -83,6 +85,9 @@ export interface CaptureRecord {
   ownerId: string;
   digestionStatus: CaptureDigestionStatus;
   extractionQuality: ExtractionQuality;
+  extractionMethod?: string;
+  extractedContent?: string;
+  extractionError?: string;
   title?: string;
   summary?: string;
   keyPoints: string[];
@@ -111,6 +116,7 @@ export interface DigestEntryPayload {
   rawAnnotations: string[];
   relatedCaptures: RelatedCaptureReference[];
   extractionQuality: ExtractionQuality;
+  extractionError?: string;
   createdAtMs: number;
 }
 
@@ -155,6 +161,8 @@ export interface KokoroRuntimeOptions {
   workspaceDir?: string;
   debounceMs?: number;
   directiveConfidenceThreshold?: number;
+  customExtractors?: ContentExtractor[];
+  maxForwardDepth?: number;
 }
 
 export interface KokoroRuntime {

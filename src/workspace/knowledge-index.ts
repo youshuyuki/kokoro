@@ -246,6 +246,7 @@ function buildCaptureRawCounts(fields: {
   title?: string;
   summary?: string;
   keyPoints?: string[];
+  extractedContent?: string;
   tags?: string[];
   rawAnnotations?: string[];
   rawText?: string;
@@ -262,6 +263,9 @@ function buildCaptureRawCounts(fields: {
   }
   if (fields.keyPoints && fields.keyPoints.length > 0) {
     extractTextFeatures(fields.keyPoints.join(" "), 1.3, counts);
+  }
+  if (fields.extractedContent) {
+    extractTextFeatures(fields.extractedContent, 1.1, counts);
   }
   if (fields.rawAnnotations && fields.rawAnnotations.length > 0) {
     extractTextFeatures(fields.rawAnnotations.join(" "), 1.2, counts);
@@ -482,6 +486,7 @@ export class KnowledgeIndex {
       title: capture.title,
       summary: capture.summary,
       keyPoints: capture.keyPoints,
+      extractedContent: capture.extractedContent,
       tags: capture.tags,
       rawAnnotations: capture.rawAnnotations,
       rawText: capture.rawText

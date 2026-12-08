@@ -51,7 +51,11 @@ function renderDigestText(
       lines.push(`值不值得看：${entry.worthWatching}`);
     }
     const qualityTag =
-      entry.extractionQuality === "limited" ? " [提取受限，已保留原链与批注]" : "";
+      entry.extractionQuality === "limited"
+        ? entry.extractionError
+          ? ` [提取受限（${entry.extractionError}），已保留原链与批注]`
+          : " [提取受限，已保留原链与批注]"
+        : "";
     lines.push(`核心摘要：${entry.summary}${qualityTag}`);
     lines.push(
       `原始批注：${entry.rawAnnotations.length > 0 ? entry.rawAnnotations.join(" / ") : "无"}`
@@ -138,6 +142,9 @@ export class DigestService {
       rawAnnotations: capture.rawAnnotations,
       relatedCaptures: capture.relatedCaptures,
       extractionQuality: capture.extractionQuality,
+      ...(capture.extractionError
+        ? { extractionError: capture.extractionError }
+        : {}),
       createdAtMs: capture.createdAtMs
     }));
 

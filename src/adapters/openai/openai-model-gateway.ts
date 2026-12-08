@@ -1,4 +1,6 @@
 import type {
+  AnalyzeImageInput,
+  AnalyzeImageResult,
   DigestCaptureInput,
   DigestCaptureResult,
   IntentClassificationInput,
@@ -270,6 +272,13 @@ export class OpenAIModelGateway implements ModelGateway {
       annotations: input.annotations,
       links: input.links,
       extractedPages: input.extractedPages ?? [],
+      ...(input.extractedContent ? { extractedContent: input.extractedContent } : {}),
+      ...(input.extractionMethod ? { extractionMethod: input.extractionMethod } : {}),
+      ...(input.extractionQuality ? { extractionQuality: input.extractionQuality } : {}),
+      ...(input.extractionError ? { extractionError: input.extractionError } : {}),
+      ...(input.shareCards && input.shareCards.length > 0
+        ? { shareCards: input.shareCards }
+        : {}),
       profileContext: input.profileContext,
       profile: input.profile,
       relatedCandidates: input.relatedCandidates
@@ -371,6 +380,86 @@ export class OpenAIModelGateway implements ModelGateway {
             ? parsed.replyText.trim()
             : rawText.trim();
         return { replyText };
+      }
+    });
+  }
+
+  async analyzeImage(
+    input: AnalyzeImageInput
+  ): Promise<ModelResponse<AnalyzeImageResult>> {
+    const validImages = input.images.filter(
+      (img) =>
+        typeof img.url === "string" &&
+        (/^(?:https?:\/\/|data:image\/)/i.test(img.url.trim()))
+    );
+    if (validImages.length === 0) {
+      throw new Error(
+        `analyzeImage requires at least one http(s) or data:image URL (capture ${input.captureId})`
+      );
+    }
+
+    const promptText = JSON.stringify({
+      captureId: input.captureId,
+      annotations: input.annotations,
+      rawText: input.rawText ?? "",
+      imageTitles: validImages.map((img) => img.title).filter(Boolean),
+      profileContext: input.profileContext
+    });
+
+    const userParts: OpenAIContentPart[] = [
+      { type: "text", text: promptText },
+      ...validImages.map((img) => ({
+        type: "image_url" as const,
+        image_url: {
+          url: img.url.trim(),
+          detail: img.detail ?? ("auto" as const)
+        }
+      }))
+    ];
+
+    const messages: OpenAIChatMessage[] = [
+      {
+        role: "system",
+        content: [
+          "You are Kokoro's multimodal visual analyzer.",
+          "Inspect the screenshot or image(s) carefully together with the Owner's annotations.",
+          "Transcribe important visible text, code, quotes, or chart labels into extractedText, summarize what the image shows in description, and list concise keyPoints.",
+          'Respond strictly as a JSON object: {"title":"optional string","description":"...","extractedText":"optional string","keyPoints":["..."],"tags":["optional"]}.'
+        ].join(" ")
+      },
+      {
+        role: "user",
+        content: userParts
+      }
+    ];
+
+    return this.completeJson<AnalyzeImageResult>("main", messages, {
+      allowRawTextFallback: true,
+      parse: (parsed, rawText) => {
+        const title =
+          typeof parsed.title === "string" && parsed.title.trim().length > 0
+            ? parsed.title.trim()
+            : undefined;
+        const description =
+          typeof parsed.description === "string" &&
+          parsed.description.trim().length > 0
+            ? parsed.description.trim()
+            : rawText.trim() || input.annotations.join(" / ") || "图片内容分析";
+        const extractedText =
+          typeof parsed.extractedText === "string" &&
+          parsed.extractedText.trim().length > 0
+            ? parsed.extractedText.trim()
+            : undefined;
+        const keyPoints = toStringArray(parsed.keyPoints);
+        const tags = toStringArray(parsed.tags);
+
+        return {
+          ...(title ? { title } : {}),
+          description,
+          ...(extractedText ? { extractedText } : {}),
+          keyPoints,
+          ...(tags.length > 0 ? { tags } : {})
+        };
       }
     });
   }

@@ -5,9 +5,9 @@ import {
   OpenAIModelGateway,
   type OpenAIModelGatewayConfig
 } from "../adapters/openai/openai-model-gateway.js";
+import { createDefaultExternalTools } from "../adapters/web/http-web-fetcher.js";
 import type { KokoroRuntime } from "../domain/types.js";
 import { systemClock } from "../ports/clock.js";
-import { createNoopExternalTools } from "../ports/external-tools.js";
 import { createKokoroRuntime } from "../runtime/create-runtime.js";
 
 export interface KokoroLiveConfig {
@@ -116,7 +116,7 @@ export function createLiveKokoroRuntimeFromConfig(
     {
       channel,
       modelGateway,
-      externalTools: createNoopExternalTools(),
+      externalTools: createDefaultExternalTools(),
       clock: systemClock
     },
     {

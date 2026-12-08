@@ -10,6 +10,10 @@ import type { Clock } from "../ports/clock.js";
 import type { ExternalToolsPort } from "../ports/external-tools.js";
 import type { ModelGateway } from "../ports/model-gateway.js";
 import { DigestService } from "../digest/digest-service.js";
+import { ImageExtractor } from "../extractors/image-extractor.js";
+import { QqForwardExtractor } from "../extractors/qq-forward-extractor.js";
+import { ExtractorRegistry } from "../extractors/registry.js";
+import { WebPageExtractor } from "../extractors/web-page-extractor.js";
 import { CaptureDigestor } from "../pipeline/capture-digestor.js";
 import { InboundAggregator } from "../pipeline/inbound-aggregator.js";
 import { IntentRouter } from "../pipeline/intent-router.js";
@@ -95,6 +99,12 @@ export function createKokoroRuntime(
     clock: ports.clock,
     directiveConfidenceThreshold: options.directiveConfidenceThreshold
   });
+  const extractorRegistry = new ExtractorRegistry([
+    new QqForwardExtractor(),
+    new ImageExtractor(),
+    new WebPageExtractor(),
+    ...(options.customExtractors ?? [])
+  ]);
   const digestor = new CaptureDigestor({
     db,
     archive,
@@ -102,7 +112,10 @@ export function createKokoroRuntime(
     knowledgeIndex,
     modelGateway: ports.modelGateway,
     externalTools: ports.externalTools,
-    clock: ports.clock
+    clock: ports.clock,
+    channel: ports.channel,
+    extractorRegistry,
+    maxForwardDepth: options.maxForwardDepth
   });
   const digestService = new DigestService({
     db,

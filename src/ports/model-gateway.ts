@@ -2,10 +2,15 @@ import type {
   CaptureLink,
   CaptureSourceItem,
   DigestEntryPayload,
+  ExtractionQuality,
   OwnerProfile,
   RelatedCaptureCandidate,
   RelatedCaptureReference
 } from "../domain/types.js";
+import type {
+  ExtractedPageInfo,
+  ShareCardMetadata
+} from "../extractors/registry.js";
 
 export interface TokenUsage {
   inputTokens: number;
@@ -37,12 +42,12 @@ export interface DigestCaptureInput {
   rawText: string;
   annotations: string[];
   links: CaptureLink[];
-  extractedPages?: Array<{
-    url: string;
-    title?: string;
-    textContent?: string;
-    extractionStatus: "full" | "limited";
-  }>;
+  extractedPages?: ExtractedPageInfo[];
+  extractedContent?: string;
+  extractionMethod?: string;
+  extractionQuality?: ExtractionQuality;
+  extractionError?: string;
+  shareCards?: ShareCardMetadata[];
   sourceItems: CaptureSourceItem[];
   profileContext?: string;
   profile?: OwnerProfile;
@@ -113,6 +118,28 @@ export interface ReplyDirectiveResult {
   replyText: string;
 }
 
+export interface AnalyzeImageImage {
+  url: string;
+  detail?: "low" | "high" | "auto";
+  title?: string;
+}
+
+export interface AnalyzeImageInput {
+  captureId: string;
+  images: AnalyzeImageImage[];
+  annotations: string[];
+  rawText?: string;
+  profileContext?: string;
+}
+
+export interface AnalyzeImageResult {
+  title?: string;
+  description: string;
+  extractedText?: string;
+  keyPoints: string[];
+  tags?: string[];
+}
+
 export interface ModelGateway {
   classifyIntent(
     input: IntentClassificationInput
@@ -123,6 +150,9 @@ export interface ModelGateway {
   replyDirective(
     input: ReplyDirectiveInput
   ): Promise<ModelResponse<ReplyDirectiveResult>>;
+  analyzeImage?(
+    input: AnalyzeImageInput
+  ): Promise<ModelResponse<AnalyzeImageResult>>;
   evaluateRelatedCaptures?(
     input: EvaluateRelatedCapturesInput
   ): Promise<ModelResponse<EvaluateRelatedCapturesResult>>;
