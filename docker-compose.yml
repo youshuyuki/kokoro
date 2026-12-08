@@ -2,6 +2,8 @@ services:
   napcat:
     image: ${NAPCAT_IMAGE:-ghcr.io/napneko/nodenapcat:latest}
     container_name: kokoro-napcat
+    hostname: ${NAPCAT_HOSTNAME:-kokoro-napcat}
+    mac_address: ${NAPCAT_MAC_ADDRESS:-02:42:ac:11:00:66}
     restart: unless-stopped
     environment:
       - NAPCAT_UID=${NAPCAT_UID:-1000}
