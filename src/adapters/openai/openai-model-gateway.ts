@@ -398,6 +398,13 @@ export class OpenAIModelGateway implements ModelGateway {
       annotations: input.annotations,
       links: input.links,
       extractedPages: input.extractedPages ?? [],
+      ...(input.extractedContent ? { extractedContent: input.extractedContent } : {}),
+      ...(input.extractionMethod ? { extractionMethod: input.extractionMethod } : {}),
+      ...(input.extractionQuality ? { extractionQuality: input.extractionQuality } : {}),
+      ...(input.extractionError ? { extractionError: input.extractionError } : {}),
+      ...(input.shareCards && input.shareCards.length > 0
+        ? { shareCards: input.shareCards }
+        : {}),
       profileContext: input.profileContext,
       profile: input.profile,
       relatedCandidates: input.relatedCandidates
@@ -496,23 +503,64 @@ export class OpenAIModelGateway implements ModelGateway {
   async analyzeImage(
     input: AnalyzeImageInput
   ): Promise<ModelResponse<AnalyzeImageResult>> {
-    const imageUrl =
-      input.dataUrl ??
-      (input.base64
-        ? `data:${input.mimeType ?? "image/jpeg"};base64,${input.base64}`
-        : input.imageUrl);
+    const isBatchImages = input.images !== undefined;
+    const resolvedImages: Array<{
+      url: string;
+      detail: "low" | "high" | "auto";
+      title?: string;
+    }> = [];
+
+    if (input.images) {
+      for (const img of input.images) {
+        if (
+          typeof img.url === "string" &&
+          /^(?:https?:\/\/|data:image\/)/i.test(img.url.trim())
+        ) {
+          resolvedImages.push({
+            url: img.url.trim(),
+            detail: img.detail ?? "auto",
+            ...(img.title ? { title: img.title } : {})
+          });
+        }
+      }
+      if (resolvedImages.length === 0) {
+        throw new Error(
+          `analyzeImage requires at least one http(s) or data:image URL (capture ${input.captureId ?? "unknown"})`
+        );
+      }
+    } else {
+      const singleUrl =
+        input.dataUrl ??
+        (input.base64
+          ? `data:${input.mimeType ?? "image/jpeg"};base64,${input.base64}`
+          : input.imageUrl);
+      if (singleUrl && /^(?:https?:\/\/|data:image\/)/i.test(singleUrl)) {
+        resolvedImages.push({
+          url: singleUrl.trim(),
+          detail: "high"
+        });
+      }
+    }
+
     const metaText = JSON.stringify({
       captureId: input.captureId,
       prompt: input.prompt,
       contextText: input.contextText,
       annotations: input.annotations,
+      rawText: input.rawText,
+      imageTitles: resolvedImages.map((img) => img.title).filter(Boolean),
+      profileContext: input.profileContext,
       timestampSeconds: input.timestampSeconds
     });
+
     const userContent: string | OpenAIContentPart[] =
-      imageUrl && /^(?:https?:\/\/|data:image\/)/i.test(imageUrl)
+      resolvedImages.length > 0
         ? [
             { type: "text", text: metaText },
-            { type: "image_url", image_url: { url: imageUrl, detail: "high" } }
+            ...resolvedImages.map((img) => ({
+              type: "image_url" as const,
+              image_url: { url: img.url, detail: img.detail }
+            }))
           ]
         : metaText;
 
@@ -521,8 +569,9 @@ export class OpenAIModelGateway implements ModelGateway {
         role: "system",
         content: [
           "You are Kokoro's multimodal visual analyst.",
-          "Describe strictly what is visibly shown in the image or video frame without fabricating unseen details.",
-          'Respond strictly as a JSON object: {"description":"...","keyDetails":["..."],"extractedText":"optional string"}.'
+          "Inspect the screenshot, image(s), or video frame carefully together with any Owner annotations without fabricating unseen details.",
+          "Transcribe visible text, code, quotes, or chart labels into extractedText, summarize what is shown into description, and list concise keyPoints/keyDetails.",
+          'Respond strictly as a JSON object: {"title":"optional string","description":"...","extractedText":"optional string","keyPoints":["..."],"keyDetails":["..."],"tags":["optional"]}.'
         ].join(" ")
       },
       {
@@ -532,20 +581,34 @@ export class OpenAIModelGateway implements ModelGateway {
     ];
 
     return this.completeJson<AnalyzeImageResult>("main", messages, {
+      allowRawTextFallback: isBatchImages,
       parse: (parsed, rawText) => {
+        const title =
+          typeof parsed.title === "string" && parsed.title.trim().length > 0
+            ? parsed.title.trim()
+            : undefined;
         const description =
           typeof parsed.description === "string" && parsed.description.trim().length > 0
             ? parsed.description.trim()
-            : rawText.trim();
+            : rawText.trim() ||
+              (input.annotations?.join(" / ") ?? "") ||
+              "图片内容分析";
+        const keyPoints = toStringArray(parsed.keyPoints);
         const keyDetails = toStringArray(parsed.keyDetails);
         const extractedText =
-          typeof parsed.extractedText === "string" && parsed.extractedText.trim().length > 0
+          typeof parsed.extractedText === "string" &&
+          parsed.extractedText.trim().length > 0
             ? parsed.extractedText.trim()
             : undefined;
+        const tags = toStringArray(parsed.tags);
+
         return {
+          ...(title ? { title } : {}),
           description,
+          ...(isBatchImages || keyPoints.length > 0 ? { keyPoints } : {}),
           ...(keyDetails.length > 0 ? { keyDetails } : {}),
-          ...(extractedText ? { extractedText } : {})
+          ...(extractedText ? { extractedText } : {}),
+          ...(tags.length > 0 ? { tags } : {})
         };
       }
     });

@@ -572,4 +572,125 @@ describe("OpenAI-compatible tiered ModelGateway contract", () => {
       }
     });
   });
+
+  test("routes analyzeImage to main tier with Owner annotations and image_url parts, parses visual details, records TokenUsage, and throws on VLM failure", async () => {
+    const routerServer = await startMockOpenAIServer(() => ({
+      status: 500,
+      body: { error: "router should not receive vision calls" }
+    }));
+
+    let failVlm = false;
+    const mainServer = await startMockOpenAIServer(() => {
+      if (failVlm) {
+        return {
+          status: 503,
+          body: { error: "vision backend unavailable" }
+        };
+      }
+      return {
+        body: {
+          model: "main-vision-2026",
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: JSON.stringify({
+                  title: "SQLite FTS5 trigram 参数截图",
+                  description: "展示终端里的 SQLite FTS5 trigram 建表命令和查询耗时对比图。",
+                  extractedText: "CREATE VIRTUAL TABLE captures_fts USING fts5(tokenize='trigram');",
+                  keyPoints: ["使用 trigram 分词器支持中文子串", "查询耗时从 120ms 降至 8ms"],
+                  tags: ["sqlite", "fts5"]
+                })
+              }
+            }
+          ],
+          usage: {
+            prompt_tokens: 640,
+            completion_tokens: 95,
+            total_tokens: 735
+          }
+        }
+      };
+    });
+
+    const gateway = new OpenAIModelGateway({
+      router: {
+        baseUrl: routerServer.baseUrl,
+        apiKey: "router-key",
+        model: "router-fast"
+      },
+      main: {
+        baseUrl: `${mainServer.baseUrl}/v1`,
+        apiKey: "main-vision-key",
+        model: "main-vision"
+      }
+    });
+
+    const result = await gateway.analyzeImage({
+      captureId: "cap_vis_1",
+      images: [
+        { url: "https://gchat.qpic.cn/gchatpic_new/screenshot-1.png", detail: "high" },
+        { url: "data:image/png;base64,iVBORw0KGgo=", detail: "auto" }
+      ],
+      annotations: ["重点看图里的 trigram 建表参数和性能对比"]
+    });
+
+    expect(routerServer.requests).toHaveLength(0);
+    expect(mainServer.requests).toHaveLength(1);
+    expect(mainServer.requests[0].method).toBe("POST");
+    expect(mainServer.requests[0].url).toBe("/v1/chat/completions");
+    expect(mainServer.requests[0].authorization).toBe("Bearer main-vision-key");
+    expect(mainServer.requests[0].body.response_format).toEqual({ type: "json_object" });
+
+    const sentMessages = mainServer.requests[0].body.messages as Array<{
+      role: string;
+      content: string | Array<{ type: string; text?: string; image_url?: { url: string; detail?: string } }>;
+    }>;
+    const userParts = sentMessages[1].content as Array<{
+      type: string;
+      text?: string;
+      image_url?: { url: string; detail?: string };
+    }>;
+    expect(userParts[0].type).toBe("text");
+    expect(userParts[0].text).toContain("重点看图里的 trigram 建表参数和性能对比");
+    expect(userParts[1]).toEqual({
+      type: "image_url",
+      image_url: {
+        url: "https://gchat.qpic.cn/gchatpic_new/screenshot-1.png",
+        detail: "high"
+      }
+    });
+    expect(userParts[2]).toEqual({
+      type: "image_url",
+      image_url: {
+        url: "data:image/png;base64,iVBORw0KGgo=",
+        detail: "auto"
+      }
+    });
+
+    expect(result).toEqual({
+      data: {
+        title: "SQLite FTS5 trigram 参数截图",
+        description: "展示终端里的 SQLite FTS5 trigram 建表命令和查询耗时对比图。",
+        extractedText: "CREATE VIRTUAL TABLE captures_fts USING fts5(tokenize='trigram');",
+        keyPoints: ["使用 trigram 分词器支持中文子串", "查询耗时从 120ms 降至 8ms"],
+        tags: ["sqlite", "fts5"]
+      },
+      usage: {
+        inputTokens: 640,
+        outputTokens: 95,
+        totalTokens: 735,
+        model: "main-vision-2026"
+      }
+    });
+
+    failVlm = true;
+    await expect(
+      gateway.analyzeImage({
+        captureId: "cap_vis_fail",
+        images: [{ url: "https://example.com/broken.png" }],
+        annotations: ["截图"]
+      })
+    ).rejects.toThrow(/503/);
+  });
 });

@@ -10,6 +10,10 @@ export interface ChannelLifecycleHooks {
   onConnected?: () => Promise<void> | void;
 }
 
+export interface FetchForwardMessagesOptions {
+  maxDepth?: number;
+}
+
 export interface ChannelPort {
   start(
     onInbound: InboundMessageHandler,
@@ -22,5 +26,8 @@ export interface ChannelPort {
     conversationId: string,
     options?: { count?: number }
   ): Promise<ChannelInboundMessage[]>;
-  fetchForwardMessages?(forwardId: string): Promise<ChannelInboundMessage[]>;
+  fetchForwardMessages?(
+    forwardId: string,
+    options?: FetchForwardMessagesOptions
+  ): Promise<ChannelInboundMessage[]>;
 }

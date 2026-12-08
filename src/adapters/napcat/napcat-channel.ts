@@ -8,12 +8,15 @@ import type {
 import type {
   ChannelLifecycleHooks,
   ChannelPort,
+  FetchForwardMessagesOptions,
   InboundMessageHandler
 } from "../../ports/channel.js";
 import {
+  buildGetForwardMsgParams,
   buildGetFriendMsgHistoryParams,
   buildSendPrivateForwardMsgParams,
   buildSendPrivateMsgParams,
+  parseOneBotForwardMessagesResponse,
   parseOneBotFriendHistoryResponse,
   parseOneBotPrivateMessageEvent,
   splitTextIntoChunks
@@ -30,6 +33,7 @@ export interface NapCatChannelOptions {
   reconnectMaxDelayMs?: number;
   maxTextChunkLength?: number;
   historyCount?: number;
+  maxForwardDepth?: number;
   fallbackToTextOnForwardError?: boolean;
 }
 
@@ -78,6 +82,7 @@ export class NapCatChannel implements ChannelPort {
   private readonly reconnectMaxDelayMs: number;
   private readonly maxTextChunkLength: number;
   private readonly historyCount: number;
+  private readonly maxForwardDepth: number;
   private readonly fallbackToTextOnForwardError: boolean;
 
   private ws: WebSocket | undefined;
@@ -101,6 +106,7 @@ export class NapCatChannel implements ChannelPort {
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 30_000;
     this.maxTextChunkLength = options.maxTextChunkLength ?? 1_500;
     this.historyCount = options.historyCount ?? 50;
+    this.maxForwardDepth = options.maxForwardDepth ?? 5;
     this.fallbackToTextOnForwardError = options.fallbackToTextOnForwardError ?? true;
   }
 
@@ -199,6 +205,114 @@ export class NapCatChannel implements ChannelPort {
     });
     const data = await this.callAction("get_friend_msg_history", params);
     return parseOneBotFriendHistoryResponse(data, this.channelId, conversationId);
+  }
+
+  async fetchForwardMessages(
+    forwardId: string,
+    options?: FetchForwardMessagesOptions
+  ): Promise<ChannelInboundMessage[]> {
+    const maxDepth = Math.max(1, options?.maxDepth ?? this.maxForwardDepth);
+    const maxNodes = 64;
+    let fetchCount = 0;
+
+    const expandForward = async (
+      currentId: string,
+      depth: number,
+      ancestors: Set<string>,
+      parentForwardId?: string
+    ): Promise<ChannelInboundMessage[]> => {
+      fetchCount += 1;
+      const params = buildGetForwardMsgParams(currentId);
+      const data = await this.callAction("get_forward_msg", params);
+      const nodes = parseOneBotForwardMessagesResponse(
+        data,
+        this.channelId,
+        currentId
+      );
+
+      const expanded: ChannelInboundMessage[] = [];
+      for (const node of nodes) {
+        const meta: Record<string, unknown> = {
+          ...(node.rawMetadata ?? {}),
+          forwardId: currentId,
+          forwardDepth: depth,
+          ...(parentForwardId ? { forwardParentId: parentForwardId } : {})
+        };
+        const forwardErrors: string[] = [];
+        const forwardWarnings: string[] = [];
+        const expandedForwardIds: string[] = [];
+        const failedForwardIds: Record<string, string> = {};
+        const nestedMessages: ChannelInboundMessage[] = [];
+
+        const childForwardIds: string[] = [];
+        for (const seg of node.segments) {
+          if (seg.type === "forward" && seg.id) {
+            childForwardIds.push(seg.id);
+          }
+        }
+
+        for (const childId of childForwardIds) {
+          if (depth + 1 >= maxDepth) {
+            forwardWarnings.push(
+              `已达到最大嵌套深度 (${maxDepth})，跳过子转发 ${childId}`
+            );
+            continue;
+          }
+          if (ancestors.has(childId)) {
+            forwardWarnings.push(
+              `检测到循环引用子转发 ${childId}，已跳过展开`
+            );
+            continue;
+          }
+          if (fetchCount >= maxNodes) {
+            forwardWarnings.push(
+              `已达到单次最大展开节点数 (${maxNodes})，跳过子转发 ${childId}`
+            );
+            continue;
+          }
+
+          try {
+            const nextAncestors = new Set(ancestors);
+            nextAncestors.add(childId);
+            const children = await expandForward(
+              childId,
+              depth + 1,
+              nextAncestors,
+              currentId
+            );
+            expandedForwardIds.push(childId);
+            nestedMessages.push(...children);
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            forwardErrors.push(`子转发 ${childId} 拉取失败: ${reason}`);
+            failedForwardIds[childId] = reason;
+          }
+        }
+
+        if (expandedForwardIds.length > 0) {
+          meta.expandedForwardIds = expandedForwardIds;
+        }
+        if (Object.keys(failedForwardIds).length > 0) {
+          meta.failedForwardIds = failedForwardIds;
+        }
+        if (forwardErrors.length > 0) {
+          meta.forwardErrors = forwardErrors;
+        }
+        if (forwardWarnings.length > 0) {
+          meta.forwardWarnings = forwardWarnings;
+        }
+
+        expanded.push({
+          ...node,
+          rawMetadata: meta
+        });
+        expanded.push(...nestedMessages);
+      }
+
+      return expanded;
+    };
+
+    return expandForward(forwardId, 0, new Set([forwardId]));
   }
 
   private createSocket(): WebSocket {

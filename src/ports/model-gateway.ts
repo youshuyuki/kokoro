@@ -5,10 +5,15 @@ import type {
   CaptureRecord,
   CaptureSourceItem,
   DigestEntryPayload,
+  ExtractionQuality,
   OwnerProfile,
   RelatedCaptureCandidate,
   RelatedCaptureReference
 } from "../domain/types.js";
+import type {
+  ExtractedPageInfo,
+  ShareCardMetadata
+} from "../extractors/registry.js";
 import type { ExtractedKeyframe } from "./external-tools.js";
 
 export interface TokenUsage {
@@ -41,12 +46,12 @@ export interface DigestCaptureInput {
   rawText: string;
   annotations: string[];
   links: CaptureLink[];
-  extractedPages?: Array<{
-    url: string;
-    title?: string;
-    textContent?: string;
-    extractionStatus: "full" | "limited";
-  }>;
+  extractedPages?: ExtractedPageInfo[];
+  extractedContent?: string;
+  extractionMethod?: string;
+  extractionQuality?: ExtractionQuality;
+  extractionError?: string;
+  shareCards?: ShareCardMetadata[];
   sourceItems: CaptureSourceItem[];
   profileContext?: string;
   profile?: OwnerProfile;
@@ -68,8 +73,15 @@ export interface DigestCaptureResult {
   extractMetadata?: CaptureExtractMetadata;
 }
 
+export interface AnalyzeImageImage {
+  url: string;
+  detail?: "low" | "high" | "auto";
+  title?: string;
+}
+
 export interface AnalyzeImageInput {
   captureId?: string;
+  images?: AnalyzeImageImage[];
   imageUrl?: string;
   filePath?: string;
   dataUrl?: string;
@@ -78,13 +90,18 @@ export interface AnalyzeImageInput {
   prompt?: string;
   contextText?: string;
   annotations?: string[];
+  rawText?: string;
+  profileContext?: string;
   timestampSeconds?: number;
 }
 
 export interface AnalyzeImageResult {
+  title?: string;
   description: string;
+  keyPoints?: string[];
   keyDetails?: string[];
   extractedText?: string;
+  tags?: string[];
 }
 
 export interface EvaluateRelatedCapturesInput {

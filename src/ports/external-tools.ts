@@ -2,6 +2,8 @@ export interface WebPageContent {
   url: string;
   title?: string;
   textContent?: string;
+  coverImageUrl?: string;
+  summary?: string;
   extractionStatus: "full" | "limited";
   errorReason?: string;
 }

@@ -224,6 +224,10 @@ function formatCaptureDetailBlock(
     }
   }
 
+  if (capture?.extractedContent && !transcript) {
+    lines.push(`提取内容详情：\n${capture.extractedContent}`);
+  }
+
   if (capture?.rawText) {
     lines.push(`原始输入：\n${capture.rawText}`);
   }

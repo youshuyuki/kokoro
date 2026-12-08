@@ -414,7 +414,11 @@ function formatForwardEntryNodeText(entry: DigestEntryPayload): string {
     lines.push(`值不值得看：${entry.worthWatching}`);
   }
   const qualityTag =
-    entry.extractionQuality === "limited" ? " [提取受限，已保留原链与批注]" : "";
+    entry.extractionQuality === "limited"
+      ? entry.extractionError
+        ? ` [提取受限（${entry.extractionError}），已保留原链与批注]`
+        : " [提取受限，已保留原链与批注]"
+      : "";
   lines.push(`核心摘要：${entry.summary}${qualityTag}`);
   if (entry.keyPoints.length > 0) {
     lines.push("核心要点：");
@@ -618,4 +622,156 @@ export function parseOneBotFriendHistoryResponse(
   });
 
   return parsed;
+}
+
+export interface OneBotGetForwardMsgParams {
+  id: string;
+  message_id: string;
+}
+
+export function buildGetForwardMsgParams(
+  forwardId: string
+): OneBotGetForwardMsgParams {
+  const trimmed = forwardId.trim();
+  if (!trimmed) {
+    throw new Error("Forward ID must not be empty");
+  }
+  return {
+    id: trimmed,
+    message_id: trimmed
+  };
+}
+
+function normalizeForwardTimestampMs(rawTime: unknown): number | undefined {
+  if (typeof rawTime !== "number" || !Number.isFinite(rawTime) || rawTime <= 0) {
+    return undefined;
+  }
+  return rawTime > 1e12 ? rawTime : rawTime * 1000;
+}
+
+export function parseOneBotForwardMessagesResponse(
+  responseData: unknown,
+  channelId = "qq-napcat",
+  forwardId = "forward"
+): ChannelInboundMessage[] {
+  const dataObj =
+    isRecord(responseData) && isRecord(responseData.data)
+      ? responseData.data
+      : responseData;
+  if (!isRecord(dataObj)) {
+    return [];
+  }
+
+  const rawList = Array.isArray(dataObj.messages)
+    ? dataObj.messages
+    : Array.isArray(dataObj.message)
+      ? dataObj.message
+      : undefined;
+  if (!rawList) {
+    return [];
+  }
+
+  interface SortableForwardItem {
+    message: ChannelInboundMessage;
+    originalIndex: number;
+    sortTimestampMs: number;
+  }
+
+  const sortable: SortableForwardItem[] = [];
+  let prevTimestampMs = 0;
+
+  for (let idx = 0; idx < rawList.length; idx++) {
+    const rawEntry = rawList[idx];
+    if (!isRecord(rawEntry)) {
+      continue;
+    }
+
+    const nodeData =
+      rawEntry.type === "node" && isRecord(rawEntry.data)
+        ? rawEntry.data
+        : rawEntry;
+    const senderObj = isRecord(nodeData.sender) ? nodeData.sender : undefined;
+
+    const senderId =
+      toIdString(senderObj?.user_id) ??
+      toIdString(nodeData.user_id) ??
+      toIdString(nodeData.uin) ??
+      "unknown";
+    const senderNickname =
+      toNonEmptyString(senderObj?.card) ??
+      toNonEmptyString(senderObj?.nickname) ??
+      toNonEmptyString(nodeData.card) ??
+      toNonEmptyString(nodeData.nickname) ??
+      toNonEmptyString(nodeData.name);
+
+    const messageId =
+      toIdString(nodeData.message_id) ??
+      toIdString(nodeData.real_id) ??
+      toIdString(rawEntry.message_id) ??
+      `${forwardId}#${idx}`;
+
+    const rawContent =
+      nodeData.content ?? nodeData.message ?? nodeData.raw_message;
+    const { segments, attachments, text, replyToMessageId } =
+      normalizeSegmentsAndAttachments(rawContent);
+
+    const parsedTimestampMs = normalizeForwardTimestampMs(
+      nodeData.time ?? rawEntry.time
+    );
+    const timestampMs = parsedTimestampMs ?? 0;
+    const sortTimestampMs = parsedTimestampMs ?? prevTimestampMs;
+    prevTimestampMs = sortTimestampMs;
+
+    const rawMetadata: Record<string, unknown> = {
+      platform: "onebot11",
+      forwardId
+    };
+    if (senderNickname) {
+      rawMetadata.senderNickname = senderNickname;
+    }
+    if (toNonEmptyString(nodeData.message_type)) {
+      rawMetadata.messageType = nodeData.message_type;
+    }
+    if (toIdString(nodeData.group_id)) {
+      rawMetadata.groupId = toIdString(nodeData.group_id);
+    }
+    if (typeof nodeData.message_seq === "number") {
+      rawMetadata.messageSeq = nodeData.message_seq;
+    }
+    if (toNonEmptyString(nodeData.raw_message)) {
+      rawMetadata.rawMessage = nodeData.raw_message;
+    }
+
+    const conversationType =
+      toNonEmptyString(nodeData.message_type) ?? "forward";
+    const groupId = toIdString(nodeData.group_id);
+    const conversationId = groupId ? `group:${groupId}` : `forward:${forwardId}`;
+
+    sortable.push({
+      message: {
+        messageId,
+        channelId,
+        senderId,
+        conversationType,
+        conversationId,
+        timestampMs,
+        segments,
+        text,
+        ...(replyToMessageId ? { replyToMessageId } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
+        rawMetadata
+      },
+      originalIndex: idx,
+      sortTimestampMs
+    });
+  }
+
+  sortable.sort((a, b) => {
+    if (a.sortTimestampMs !== b.sortTimestampMs) {
+      return a.sortTimestampMs - b.sortTimestampMs;
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+
+  return sortable.map((item) => item.message);
 }
