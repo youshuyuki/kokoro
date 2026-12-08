@@ -512,7 +512,7 @@ export function renderWebConsoleHtml(): string {
             ? '<div class="kv-block" style="color:var(--danger);"><strong>提取错误：</strong>' + escapeHtml(data.extractionError) + '</div>'
             : "") +
           '<div class="kv-block"><strong>Markdown 路径：</strong>' + escapeHtml(data.markdownPath || "-") +
-            ' · <strong>原始消息条目数：</strong>' + escapeHtml((data.sourceItems || []).length) + '</div>' +
+            ' · <strong>原始输入条数：</strong>' + escapeHtml((data.sourceItems || []).length) + '</div>' +
           (data.extractMetadata
             ? '<div class="kv-block"><strong>提取元数据：</strong><pre class="code-box">' +
                 escapeHtml(JSON.stringify(data.extractMetadata, null, 2)) + '</pre></div>'
@@ -650,9 +650,9 @@ export function renderWebConsoleHtml(): string {
           '</div>' +
           (steps.length === 0
             ? '<div class="muted" style="margin-top:8px;">该 Task 暂无多步工具执行记录。</div>'
-            : '<table style="margin-top:8px;"><thead><tr><th>Step</th><th>动作</th><th>工具</th><th>结果</th><th>Tokens</th><th>输出摘要</th></tr></thead><tbody>' +
+            : '<table style="margin-top:8px;"><thead><tr><th>Step</th><th>步骤类型</th><th>工具</th><th>结果</th><th>Tokens</th><th>输出摘要</th></tr></thead><tbody>' +
                 steps.map(function (s) {
-                  return '<tr><td>#' + s.stepIndex + '</td><td>' + escapeHtml(s.action) + '</td><td>' +
+                  return '<tr><td>#' + s.stepIndex + '</td><td>' + escapeHtml(s.stepType) + '</td><td>' +
                     escapeHtml(s.toolName || "-") + '</td><td>' + escapeHtml(s.outcomeStatus) + '</td><td>' +
                     s.tokenUsageTotal + '</td><td>' + escapeHtml(s.outputSummary) + '</td></tr>';
                 }).join("") +

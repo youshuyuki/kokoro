@@ -1,3 +1,4 @@
+import { createServer as createNetServer } from "node:net";
 import { afterEach, describe, expect, test } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 import { NapCatChannel } from "../../src/adapters/napcat/napcat-channel.js";
@@ -690,5 +691,162 @@ describe("NapCat OneBot 11 protocol contract", () => {
     // Drop server-side socket -> automatic reconnect invokes onConnected again
     mock.getSockets()[0].close();
     await expect.poll(() => connectedCount, { timeout: 2000 }).toBe(2);
+  });
+
+  test("buildSendPrivateForwardMsgParams renders keyPoints, timestamped chapters, worthWatching, and deferredNotifications alongside entries identically to Digest text", () => {
+    const target = {
+      channelId: "qq-napcat",
+      conversationType: "private" as const,
+      conversationId: "private:987654321",
+      recipientId: "987654321"
+    };
+
+    const forwardParams = buildSendPrivateForwardMsgParams(
+      target,
+      {
+        digestId: "dig_full_1",
+        generatedAtMs: 1718000600000,
+        entries: [
+          {
+            index: 1,
+            captureId: "cap_bili_1",
+            title: "长播客架构拆解",
+            originalLinks: ["https://www.bilibili.com/video/BV1full"],
+            worthWatching: "值得精看",
+            summary: "详细对比三种门控模式。",
+            keyPoints: ["核心要点一：静默默认", "核心要点二：按需拉取"],
+            chapters: [
+              { title: "问题背景", startTime: "00:15", summary: "为什么周期推送令人反感" },
+              { title: "门控实现", startTime: "12:40", summary: "每日配额与免打扰时段" }
+            ],
+            rawAnnotations: ["重点看 12:40"],
+            relatedCaptures: [
+              {
+                captureId: "cap_prev",
+                title: "旧版门控设计",
+                relation: "continuation",
+                reason: "延续了早期的配额思想",
+                score: 0.9
+              }
+            ],
+            extractionQuality: "limited",
+            extractionError: "字幕缺失部分片段",
+            createdAtMs: 1718000100000
+          }
+        ],
+        inProgressItems: [],
+        deferredNotifications: [
+          {
+            index: 2,
+            id: "def_res_1",
+            logId: "ag_1",
+            sourceType: "research_result",
+            taskId: "task_res_1",
+            title: "SQLite WAL 稳定性调研",
+            summary: "WAL 在单机容器下稳定。",
+            payloadText: "调研完整结论：WAL 搭配 busy_timeout=5000 表现稳定。",
+            reason: "low_urgency",
+            createdAtMs: 1718000200000
+          }
+        ],
+        renderedText: "fallback text"
+      },
+      { selfId: "123456789", nickname: "Kokoro" }
+    );
+
+    const nodeTexts = forwardParams.messages.map((m) => m.data.content[0].data.text);
+    expect(nodeTexts.length).toBeGreaterThanOrEqual(3);
+
+    const entryNode = nodeTexts[1];
+    expect(entryNode).toContain("#1 长播客架构拆解");
+    expect(entryNode).toContain("值不值得看：值得精看");
+    expect(entryNode).toContain("提取受限（字幕缺失部分片段）");
+    expect(entryNode).toContain("核心要点：");
+    expect(entryNode).toContain("核心要点一：静默默认");
+    expect(entryNode).toContain("章节要点：");
+    expect(entryNode).toContain("[00:15] 问题背景：为什么周期推送令人反感");
+    expect(entryNode).toContain("[12:40] 门控实现：每日配额与免打扰时段");
+    expect(entryNode).toContain("重点看 12:40");
+    expect(entryNode).toContain("[延伸关联] 旧版门控设计");
+
+    const deferredNodesText = nodeTexts.slice(2).join("\n");
+    expect(deferredNodesText).toContain("#2");
+    expect(deferredNodesText).toContain("SQLite WAL 稳定性调研");
+    expect(deferredNodesText).toContain("WAL 在单机容器下稳定。");
+  });
+
+  test("NapCatChannel.start retries transient initial ECONNREFUSED by default, fires onConnected when server comes up, and throws when retryOnInitialConnect is false", async () => {
+    const reserveProbe = createNetServer();
+    await new Promise<void>((resolve) =>
+      reserveProbe.listen(0, "127.0.0.1", () => resolve())
+    );
+    const addr = reserveProbe.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Failed to allocate test port");
+    }
+    const port = addr.port;
+    await new Promise<void>((resolve) => reserveProbe.close(() => resolve()));
+
+    const wsUrl = `ws://127.0.0.1:${port}`;
+
+    // 1. retryOnInitialConnect: false preserves rejecting on initial failure
+    const failFastChannel = new NapCatChannel({
+      wsUrl,
+      retryOnInitialConnect: false
+    });
+    cleanups.push(() => failFastChannel.stop());
+    await expect(failFastChannel.start(() => {})).rejects.toThrow();
+
+    // 2. Default retryOnInitialConnect: true survives cold-start ECONNREFUSED and connects later
+    let connectedCount = 0;
+    const received: ChannelInboundMessage[] = [];
+    const coldStartChannel = new NapCatChannel({
+      wsUrl,
+      channelId: "qq-napcat",
+      reconnectBaseDelayMs: 30,
+      reconnectMaxDelayMs: 60
+    });
+    cleanups.push(() => coldStartChannel.stop());
+
+    await coldStartChannel.start(
+      (msg) => {
+        received.push(msg);
+      },
+      {
+        onConnected: () => {
+          connectedCount += 1;
+        }
+      }
+    );
+    expect(connectedCount).toBe(0);
+
+    const lateServer = new WebSocketServer({ host: "127.0.0.1", port });
+    const serverSockets: WebSocket[] = [];
+    cleanups.push(async () => {
+      for (const s of serverSockets) {
+        s.terminate();
+      }
+      await new Promise<void>((resolve) => lateServer.close(() => resolve()));
+    });
+    lateServer.on("connection", (ws) => {
+      serverSockets.push(ws);
+      ws.send(
+        JSON.stringify({
+          time: 1718000500,
+          self_id: 123456789,
+          post_type: "message",
+          message_type: "private",
+          sub_type: "friend",
+          message_id: 8801,
+          user_id: 987654321,
+          sender: { user_id: 987654321, nickname: "Owner" },
+          message: [{ type: "text", data: { text: "cold start catchup ready" } }]
+        })
+      );
+    });
+
+    await expect.poll(() => connectedCount, { timeout: 2000 }).toBe(1);
+    await expect.poll(() => received.length, { timeout: 2000 }).toBe(1);
+    expect(received[0].text).toBe("cold start catchup ready");
   });
 });

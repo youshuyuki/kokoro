@@ -15,6 +15,7 @@ export interface FetchForwardMessagesOptions {
 }
 
 export interface ChannelPort {
+  readonly channelId?: string;
   start(
     onInbound: InboundMessageHandler,
     hooks?: ChannelLifecycleHooks

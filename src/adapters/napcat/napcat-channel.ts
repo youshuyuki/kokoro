@@ -35,6 +35,7 @@ export interface NapCatChannelOptions {
   historyCount?: number;
   maxForwardDepth?: number;
   fallbackToTextOnForwardError?: boolean;
+  retryOnInitialConnect?: boolean;
 }
 
 interface PendingActionRequest {
@@ -70,10 +71,39 @@ function rawDataToString(data: RawData): string {
   return Buffer.from(data).toString("utf8");
 }
 
+function formatConnectionErrorReason(error: unknown): string {
+  if (error instanceof AggregateError) {
+    const code = (error as NodeJS.ErrnoException).code;
+    const subReasons = error.errors
+      .map((item) => (item instanceof Error ? item.message : String(item)))
+      .filter(Boolean);
+    return code
+      ? `${code}${subReasons.length > 0 ? `: ${subReasons[0]}` : ""}`
+      : subReasons[0] || "AggregateError";
+  }
+  if (error instanceof Error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return error.message || code || error.name;
+  }
+  return String(error);
+}
+
+function isPermanentWsConfigError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const code = (error as NodeJS.ErrnoException).code;
+  return (
+    code === "ERR_INVALID_URL" ||
+    error instanceof SyntaxError ||
+    /invalid url/i.test(error.message)
+  );
+}
+
 export class NapCatChannel implements ChannelPort {
   private readonly wsUrl: string;
   private readonly accessToken?: string;
-  private readonly channelId: string;
+  readonly channelId: string;
   private readonly fixedSelfId?: string;
   private observedSelfId?: string;
   private readonly nickname: string;
@@ -84,6 +114,7 @@ export class NapCatChannel implements ChannelPort {
   private readonly historyCount: number;
   private readonly maxForwardDepth: number;
   private readonly fallbackToTextOnForwardError: boolean;
+  private readonly retryOnInitialConnect: boolean;
 
   private ws: WebSocket | undefined;
   private onInbound: InboundMessageHandler | undefined;
@@ -108,6 +139,7 @@ export class NapCatChannel implements ChannelPort {
     this.historyCount = options.historyCount ?? 50;
     this.maxForwardDepth = options.maxForwardDepth ?? 5;
     this.fallbackToTextOnForwardError = options.fallbackToTextOnForwardError ?? true;
+    this.retryOnInitialConnect = options.retryOnInitialConnect ?? true;
   }
 
   async start(
@@ -122,7 +154,23 @@ export class NapCatChannel implements ChannelPort {
     this.onInbound = onInbound;
     this.hooks = hooks;
 
-    await this.connectOnce();
+    try {
+      await this.connectOnce();
+    } catch (error) {
+      if (
+        !this.retryOnInitialConnect ||
+        this.stopped ||
+        isPermanentWsConfigError(error)
+      ) {
+        this.started = false;
+        throw error;
+      }
+      console.warn(
+        `[kokoro] NapCat initial WebSocket connection failed (${formatConnectionErrorReason(error)}); scheduling reconnect.`
+      );
+      this.scheduleReconnect();
+      return;
+    }
     if (this.hooks?.onConnected) {
       await this.hooks.onConnected();
     }
@@ -333,13 +381,19 @@ export class NapCatChannel implements ChannelPort {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
 
+      const cleanup = () => {
+        socket.off("open", onOpen);
+        socket.off("error", onConnectError);
+        socket.off("close", onConnectClose);
+      };
+
       const onOpen = () => {
         if (settled) {
           return;
         }
         settled = true;
         this.reconnectAttempt = 0;
-        socket.off("error", onConnectError);
+        cleanup();
         this.attachSocketListeners(socket);
         resolve();
       };
@@ -349,15 +403,28 @@ export class NapCatChannel implements ChannelPort {
           return;
         }
         settled = true;
-        socket.off("open", onOpen);
+        cleanup();
         if (this.ws === socket) {
           this.ws = undefined;
         }
         reject(err);
       };
 
+      const onConnectClose = (code: number) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        if (this.ws === socket) {
+          this.ws = undefined;
+        }
+        reject(new Error(`WebSocket closed before open (code ${code})`));
+      };
+
       socket.once("open", onOpen);
       socket.once("error", onConnectError);
+      socket.once("close", onConnectClose);
     });
   }
 
@@ -406,7 +473,9 @@ export class NapCatChannel implements ChannelPort {
         })
         .catch((err) => {
           if (!this.stopped) {
-            console.error("[kokoro] NapCat reconnect attempt failed:", err);
+            console.error(
+              `[kokoro] NapCat reconnect attempt failed: ${formatConnectionErrorReason(err)}`
+            );
             this.scheduleReconnect();
           }
         });

@@ -451,8 +451,8 @@ describe("Kokoro background deep research and auto-decaying soft intents behavio
     expect(cappedTask.resultText).toContain("尚未验证异常断网后的恢复表现");
 
     const cappedSteps = runtime2.listTaskSteps(cappedTask.id);
-    expect(cappedSteps.some((s) => s.action === "guardrail_stop" && s.outcomeStatus === "aborted")).toBe(true);
-    expect(cappedSteps.some((s) => s.action === "synthesize" && s.outcomeStatus === "ok")).toBe(true);
+    expect(cappedSteps.some((s) => s.stepType === "guardrail_stop" && s.outcomeStatus === "aborted")).toBe(true);
+    expect(cappedSteps.some((s) => s.stepType === "synthesize" && s.outcomeStatus === "ok")).toBe(true);
 
     // Only immediate ack was sent; partial low-signal result waits quietly for Digest
     expect(channel2.sentTexts).toHaveLength(1);
@@ -581,7 +581,7 @@ describe("Kokoro background deep research and auto-decaying soft intents behavio
 
     const steps = runtime.listTaskSteps(task.id);
     expect(steps.filter((s) => s.outcomeStatus === "error")).toHaveLength(3);
-    expect(steps.some((s) => s.action === "guardrail_stop" && s.outcomeStatus === "aborted")).toBe(true);
+    expect(steps.some((s) => s.stepType === "guardrail_stop" && s.outcomeStatus === "aborted")).toBe(true);
 
     const mdFile = listFilesRecursive(path.join(dataDir, "tasks"))[0];
     const mdContent = readFileSync(mdFile, "utf8");
@@ -692,7 +692,7 @@ describe("Kokoro background deep research and auto-decaying soft intents behavio
     expect(budgetTask.resultText).toContain("Token");
 
     const steps = runtime.listTaskSteps(budgetTask.id);
-    expect(steps.some((s) => s.action === "guardrail_stop" && s.outcomeStatus === "aborted")).toBe(true);
+    expect(steps.some((s) => s.stepType === "guardrail_stop" && s.outcomeStatus === "aborted")).toBe(true);
 
     // Advance 30 minutes across local midnight -> 2026-12-09 00:10:30 UTC+8
     await clock.advanceByAsync(30 * 60 * 1000);

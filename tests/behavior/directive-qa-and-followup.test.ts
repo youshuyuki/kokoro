@@ -638,4 +638,156 @@ describe("Kokoro Directive Q&A and #N follow-up behavior", () => {
 
     await runtime.stop();
   });
+
+  test("assigns continuous #N indices to deferred background Task items in Digest, includes them in forward messages, and supports #N follow-up & research across restarts", async () => {
+    const dataDir = createTempDataDir();
+    const clock = new VirtualClock(Date.UTC(2026, 11, 8, 2, 0, 0));
+    const channel1 = new FakeChannelPort(clock);
+    const modelGateway1 = new FakeModelGateway();
+    const externalTools1 = new FakeExternalToolsPort();
+
+    externalTools1.onWebSearch = async (query) => [
+      {
+        title: "SQLite WAL Docs",
+        url: "https://sqlite.org/wal.html",
+        snippet: `Search hit for ${query}`
+      }
+    ];
+    externalTools1.onFetchWebPage = async (url) => ({
+      url,
+      title: "SQLite WAL Docs",
+      textContent: "WAL allows concurrent readers with one writer and requires local POSIX/Windows locks.",
+      extractionStatus: "full"
+    });
+
+    modelGateway1.onPlanResearchStep = async (input) => {
+      if (input.stepIndex === 0) {
+        return {
+          action: "tool_calls",
+          toolCalls: [
+            { id: "tc-1", toolName: "web_search", args: { query: input.query } }
+          ]
+        };
+      }
+      if (input.stepIndex === 1) {
+        return {
+          action: "tool_calls",
+          toolCalls: [
+            { id: "tc-2", toolName: "fetch_web_page", args: { url: "https://sqlite.org/wal.html" } }
+          ]
+        };
+      }
+      return {
+        action: "finish",
+        summary: "SQLite WAL 支持多读者单写者并发。",
+        keyFindings: ["单机本地磁盘安全", "禁止跨无锁 NFS 共享"],
+        sources: [{ title: "SQLite WAL Docs", url: "https://sqlite.org/wal.html" }],
+        highSignal: false
+      };
+    };
+
+    modelGateway1.onSynthesizeResearch = async (input) => ({
+      title: input.query.includes("补充核实") ? "WAL 锁限制深度补充" : "SQLite WAL 多进程锁表现调研",
+      summary: input.query.includes("补充核实")
+        ? "补充核实确认：WAL 需要 shm 共享内存索引，不可放在网络文件系统。"
+        : "SQLite WAL 在单机本地盘下表现稳健，多读者不会阻塞单写者。",
+      keyFindings: ["本地盘支持多读单写", "需设置 busy_timeout 防止瞬时锁冲突"],
+      gaps: [],
+      sources: [{ title: "SQLite WAL Docs", url: "https://sqlite.org/wal.html" }],
+      highSignal: false,
+      requiresOwnerDecision: false
+    });
+
+    const runtime1 = registerRuntime(
+      createKokoroRuntime(
+        { channel: channel1, modelGateway: modelGateway1, externalTools: externalTools1, clock },
+        { ownerIds: ["owner-1"], dataDir, debounceMs: 30_000, timezoneOffsetMinutes: 480 }
+      )
+    );
+
+    await runtime1.start();
+
+    // 1. Create Capture #1
+    await channel1.emitInbound({
+      messageId: "cap-mix-1",
+      text: "https://example.com/kokoro-arch Kokoro 静默消化笔记"
+    });
+    await clock.advanceByAsync(30_000);
+    await runtime1.whenIdle();
+
+    // 2. Run a low-signal background research task -> deferred silently to Digest
+    await channel1.emitInbound({
+      messageId: "res-mix-1",
+      text: "调研下 SQLite WAL 多进程锁表现"
+    });
+    await runtime1.whenIdle();
+    expect(channel1.sentTexts).toHaveLength(1); // immediate start ack only
+
+    // 3. Pull Digest -> #1 Capture + #2 Deferred Research Task
+    await channel1.emitInbound({
+      messageId: "pull-mix-1",
+      text: "看看"
+    });
+    await runtime1.whenIdle();
+
+    expect(channel1.sentForwardDigests).toHaveLength(1);
+    const digestPayload = channel1.sentForwardDigests[0].payload;
+    expect(digestPayload.entries).toHaveLength(1);
+    expect(digestPayload.entries[0].index).toBe(1);
+    expect(digestPayload.deferredNotifications).toHaveLength(1);
+    expect(digestPayload.deferredNotifications?.[0]).toMatchObject({
+      index: 2,
+      sourceType: "research_result",
+      title: "SQLite WAL 多进程锁表现调研"
+    });
+    expect(digestPayload.renderedText).toContain("#1");
+    expect(digestPayload.renderedText).toContain("#2");
+    expect(digestPayload.renderedText).toContain("SQLite WAL 多进程锁表现调研");
+
+    await runtime1.stop();
+
+    // 4. Restart runtime and follow up on #2 (deferred Task!)
+    const channel2 = new FakeChannelPort(clock);
+    const modelGateway2 = new FakeModelGateway();
+    modelGateway2.onReplyDirective = async (input) => ({
+      replyText: `后台任务展开：${input.text}`
+    });
+    modelGateway2.onPlanResearchStep = modelGateway1.onPlanResearchStep;
+    modelGateway2.onSynthesizeResearch = modelGateway1.onSynthesizeResearch;
+
+    const runtime2 = registerRuntime(
+      createKokoroRuntime(
+        { channel: channel2, modelGateway: modelGateway2, externalTools: externalTools1, clock },
+        { ownerIds: ["owner-1"], dataDir, debounceMs: 30_000, timezoneOffsetMinutes: 480 }
+      )
+    );
+    await runtime2.start();
+
+    await channel2.emitInbound({
+      messageId: "follow-deferred-2",
+      text: "展开讲讲 #2"
+    });
+    await runtime2.whenIdle();
+
+    expect(channel2.sentTexts).toHaveLength(1);
+    const followupReply = channel2.sentTexts[0].text;
+    expect(followupReply).toContain("#2");
+    expect(followupReply).toContain("SQLite WAL 多进程锁表现调研");
+    expect(followupReply).toContain("busy_timeout");
+    expect(followupReply).toContain("https://sqlite.org/wal.html");
+
+    // 5. Follow up on #2 with "核实下 #2" -> spawns seeded deep research task
+    await channel2.emitInbound({
+      messageId: "research-deferred-2",
+      text: "核实下 #2 补充核实 NFS 限制"
+    });
+    await runtime2.whenIdle();
+
+    expect(channel2.sentTexts).toHaveLength(2);
+    expect(channel2.sentTexts[1].text).toContain("已启动后台深度调研");
+    const tasks = runtime2.listTasks({ kind: "deep_research", status: "completed" });
+    expect(tasks.length).toBeGreaterThanOrEqual(2);
+
+    await runtime2.stop();
+  });
 });

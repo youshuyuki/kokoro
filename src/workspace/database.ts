@@ -14,8 +14,11 @@ import type {
   ChannelTarget,
   DailyTokenSpendSummary,
   DigestDeferredNotification,
+  DigestDeferredSnapshotItem,
   DigestEntryPayload,
   DigestSnapshot,
+  DigestSnapshotItem,
+  DigestSnapshotItemKind,
   ExtractionQuality,
   RelatedCaptureReference,
   TaskKind,
@@ -99,6 +102,10 @@ export interface RecordDigestParams {
     digestSeq: number;
     snapshot: DigestEntryPayload;
   }>;
+  deferredItems?: Array<{
+    index: number;
+    deferredNotification: DigestDeferredNotification;
+  }>;
   deferredNotificationIds?: string[];
 }
 
@@ -118,7 +125,7 @@ export interface CreateTaskParams {
 export interface RecordTaskStepParams {
   taskId: string;
   stepIndex: number;
-  action: string;
+  stepType: string;
   toolName?: string;
   toolArgs?: Record<string, unknown>;
   outcomeStatus: TaskStepOutcomeStatus;
@@ -246,6 +253,7 @@ function resolveOperationTier(operation: string, explicitTier?: string): string 
   }
   switch (operation) {
     case "classifyIntent":
+    case "groupBurstMessages":
     case "evaluateAttention":
     case "parseReminder":
     case "extractProfileUpdates":
@@ -358,7 +366,10 @@ export class WorkspaceDatabase {
       CREATE TABLE IF NOT EXISTS digest_items (
         digest_id TEXT NOT NULL,
         item_index INTEGER NOT NULL,
+        item_kind TEXT NOT NULL DEFAULT 'capture',
         capture_id TEXT NOT NULL,
+        task_id TEXT,
+        deferred_notification_id TEXT,
         digest_seq INTEGER NOT NULL,
         snapshot_json TEXT NOT NULL,
         PRIMARY KEY (digest_id, item_index)
@@ -453,6 +464,7 @@ export class WorkspaceDatabase {
 
     this.migrateCaptureColumns();
     this.migrateUsageColumns();
+    this.migrateDigestItemColumns();
     this.ensureTrigramFtsTable();
 
     const maxSeqRow = this.db
@@ -467,6 +479,26 @@ export class WorkspaceDatabase {
     this.db
       .prepare("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)")
       .run("schema_version", "4");
+  }
+
+  private migrateDigestItemColumns(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(digest_items)")
+      .all() as Array<{ name: string }>;
+    const existing = new Set(columns.map((c) => c.name));
+    if (!existing.has("item_kind")) {
+      this.db.exec(
+        "ALTER TABLE digest_items ADD COLUMN item_kind TEXT NOT NULL DEFAULT 'capture';"
+      );
+    }
+    if (!existing.has("task_id")) {
+      this.db.exec("ALTER TABLE digest_items ADD COLUMN task_id TEXT;");
+    }
+    if (!existing.has("deferred_notification_id")) {
+      this.db.exec(
+        "ALTER TABLE digest_items ADD COLUMN deferred_notification_id TEXT;"
+      );
+    }
   }
 
   private migrateUsageColumns(): void {
@@ -993,16 +1025,55 @@ export class WorkspaceDatabase {
 
       const itemStmt = this.db.prepare(`
         INSERT INTO digest_items (
-          digest_id, item_index, capture_id, digest_seq, snapshot_json
-        ) VALUES (?, ?, ?, ?, ?)
+          digest_id, item_index, item_kind, capture_id, task_id,
+          deferred_notification_id, digest_seq, snapshot_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const entry of params.entries) {
+        const snapshotPayload = {
+          kind: "capture" as const,
+          ...entry.snapshot
+        };
         itemStmt.run(
           params.digestId,
           entry.index,
+          "capture",
           entry.captureId,
+          null,
+          null,
           entry.digestSeq,
-          JSON.stringify(entry.snapshot)
+          JSON.stringify(snapshotPayload)
+        );
+      }
+
+      const deferredIdsToMark = new Set<string>(
+        params.deferredNotificationIds ?? []
+      );
+      for (const deferred of params.deferredItems ?? []) {
+        const item = deferred.deferredNotification;
+        deferredIdsToMark.add(item.id);
+        const snapshotPayload: DigestDeferredSnapshotItem = {
+          kind: "deferred_notification",
+          index: deferred.index,
+          deferredNotificationId: item.id,
+          logId: item.logId,
+          sourceType: item.sourceType,
+          ...(item.taskId ? { taskId: item.taskId } : {}),
+          ...(item.title ? { title: item.title } : {}),
+          summary: item.summary,
+          payloadText: item.payloadText,
+          reason: item.reason,
+          createdAtMs: item.createdAtMs
+        };
+        itemStmt.run(
+          params.digestId,
+          deferred.index,
+          "deferred_notification",
+          "",
+          item.taskId ?? null,
+          item.id,
+          0,
+          JSON.stringify(snapshotPayload)
         );
       }
 
@@ -1015,7 +1086,7 @@ export class WorkspaceDatabase {
         .prepare("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)")
         .run("last_digest_id", params.digestId);
 
-      if (params.deferredNotificationIds && params.deferredNotificationIds.length > 0) {
+      if (deferredIdsToMark.size > 0) {
         const markDeferredStmt = this.db.prepare(
           `UPDATE deferred_notifications
            SET status = 'delivered', digest_id = ?, delivered_at_ms = ?
@@ -1027,7 +1098,7 @@ export class WorkspaceDatabase {
         const markLogStmt = this.db.prepare(
           "UPDATE attention_gate_logs SET delivered_to_digest = 1 WHERE id = ?"
         );
-        for (const deferredId of params.deferredNotificationIds) {
+        for (const deferredId of deferredIdsToMark) {
           markDeferredStmt.run(params.digestId, params.createdAtMs, deferredId);
           const row = selectLogStmt.get(deferredId) as { log_id: string } | undefined;
           if (row) {
@@ -1042,16 +1113,59 @@ export class WorkspaceDatabase {
     channelId?: string;
     conversationId?: string;
   }): DigestSnapshot | undefined {
-    const loadEntries = (digestId: string): DigestEntryPayload[] => {
+    const loadSnapshotItems = (
+      digestId: string
+    ): { entries: DigestEntryPayload[]; items: DigestSnapshotItem[] } => {
       const itemRows = this.db
         .prepare(
-          `SELECT snapshot_json
+          `SELECT item_index, item_kind, task_id, deferred_notification_id, snapshot_json
            FROM digest_items
            WHERE digest_id = ?
            ORDER BY item_index ASC`
         )
-        .all(digestId) as Array<{ snapshot_json: string }>;
-      return itemRows.map((item) => JSON.parse(item.snapshot_json) as DigestEntryPayload);
+        .all(digestId) as Array<{
+        item_index: number;
+        item_kind: DigestSnapshotItemKind | null;
+        task_id: string | null;
+        deferred_notification_id: string | null;
+        snapshot_json: string;
+      }>;
+
+      const entries: DigestEntryPayload[] = [];
+      const items: DigestSnapshotItem[] = [];
+
+      for (const row of itemRows) {
+        const parsed = JSON.parse(row.snapshot_json) as Record<string, unknown>;
+        const kind =
+          row.item_kind ??
+          (parsed.kind === "deferred_notification" ? "deferred_notification" : "capture");
+
+        if (kind === "deferred_notification") {
+          const deferredItem = parsed as unknown as DigestDeferredSnapshotItem;
+          const normalized: DigestDeferredSnapshotItem = {
+            ...deferredItem,
+            kind: "deferred_notification",
+            index: deferredItem.index ?? row.item_index,
+            deferredNotificationId:
+              deferredItem.deferredNotificationId ??
+              row.deferred_notification_id ??
+              "",
+            ...(deferredItem.taskId ?? row.task_id
+              ? { taskId: deferredItem.taskId ?? row.task_id ?? undefined }
+              : {})
+          };
+          items.push(normalized);
+        } else {
+          const entry = parsed as unknown as DigestEntryPayload;
+          entries.push(entry);
+          items.push({
+            ...entry,
+            kind: "capture"
+          });
+        }
+      }
+
+      return { entries, items };
     };
 
     const matchesFilter = (row: { channel_id: string; conversation_id: string }) =>
@@ -1084,12 +1198,13 @@ export class WorkspaceDatabase {
         lastDigest.delivered_via !== "empty_notice" &&
         matchesFilter(lastDigest)
       ) {
-        const entries = loadEntries(lastDigest.id);
-        if (entries.length > 0) {
+        const loaded = loadSnapshotItems(lastDigest.id);
+        if (loaded.items.length > 0) {
           return {
             digestId: lastDigest.id,
             createdAtMs: lastDigest.created_at_ms,
-            entries
+            entries: loaded.entries,
+            items: loaded.items
           };
         }
       }
@@ -1123,15 +1238,16 @@ export class WorkspaceDatabase {
       return undefined;
     }
 
-    const entries = loadEntries(latestDigest.id);
-    if (entries.length === 0) {
+    const loaded = loadSnapshotItems(latestDigest.id);
+    if (loaded.items.length === 0) {
       return undefined;
     }
 
     return {
       digestId: latestDigest.id,
       createdAtMs: latestDigest.created_at_ms,
-      entries
+      entries: loaded.entries,
+      items: loaded.items
     };
   }
 
@@ -1696,7 +1812,7 @@ export class WorkspaceDatabase {
       .run(
         params.taskId,
         params.stepIndex,
-        params.action,
+        params.stepType,
         params.toolName ?? null,
         params.toolArgs ? JSON.stringify(params.toolArgs) : null,
         params.outcomeStatus,
@@ -1727,7 +1843,7 @@ export class WorkspaceDatabase {
       id: row.id,
       taskId: row.task_id,
       stepIndex: row.step_index,
-      action: row.action,
+      stepType: row.action,
       toolName: row.tool_name ?? undefined,
       toolArgs: row.tool_args_json
         ? (JSON.parse(row.tool_args_json) as Record<string, unknown>)

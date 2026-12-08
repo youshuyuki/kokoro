@@ -77,7 +77,7 @@ describe("Kokoro Profile and Knowledge Base behavior", () => {
 
     // Simulate Owner customizing PROFILE.md before next restart
     const edited = initialContent.replace(
-      "（暂无，可直接添加条目或通过对话增删）",
+      "（暂无，可直接添加条目或通过 Directive 指令增删）",
       "- Rust 编译原理"
     );
     writeFileSync(profilePath, edited, "utf8");
@@ -677,7 +677,7 @@ describe("Kokoro Profile and Knowledge Base behavior", () => {
     writeFileSync(
       profilePath,
       readFileSync(profilePath, "utf8").replace(
-        "（暂无，可直接添加条目或通过对话增删）",
+        "（暂无，可直接添加条目或通过 Directive 指令增删）",
         "- 分布式系统"
       ),
       "utf8"
@@ -721,7 +721,7 @@ describe("Kokoro Profile and Knowledge Base behavior", () => {
     writeFileSync(
       fallbackProfilePath,
       readFileSync(fallbackProfilePath, "utf8").replace(
-        "（暂无，可直接添加条目或通过对话增删）",
+        "（暂无，可直接添加条目或通过 Directive 指令增删）",
         "- 前端架构"
       ),
       "utf8"

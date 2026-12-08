@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import {
+  formatTimestampLabel,
+  formatVisualFindingLine
+} from "../domain/formatters.js";
 import type {
   CaptureExtractMetadata,
   CaptureLink,
@@ -204,13 +208,6 @@ export interface VisualRedigestionResult {
   capture: CaptureRecord;
   visualFindings: string[];
   errorReason?: string;
-}
-
-function formatSecondsLabel(seconds: number): string {
-  const total = Math.max(0, Math.floor(seconds));
-  const mins = Math.floor(total / 60);
-  const secs = total % 60;
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 function collectImageSources(capture: CaptureRecord): Array<{ url?: string; title?: string }> {
@@ -736,11 +733,13 @@ export class CaptureDigestor {
       if (visualFindings.length === 0) {
         for (const frame of frames) {
           if (frame.caption) {
-            const tsPrefix =
-              frame.timestampSeconds !== undefined
-                ? `[${formatSecondsLabel(frame.timestampSeconds)}] `
-                : "";
-            visualFindings.push(`${tsPrefix}${frame.caption}`);
+            const line = formatVisualFindingLine({
+              timestampSeconds: frame.timestampSeconds,
+              caption: frame.caption
+            });
+            if (line) {
+              visualFindings.push(line);
+            }
           }
         }
       }
@@ -939,20 +938,14 @@ export class CaptureDigestor {
         analysis.usage,
         this.clock.now().getTime()
       );
-      const tsPrefix =
-        input.timestampSeconds !== undefined
-          ? `[${formatSecondsLabel(input.timestampSeconds)}] `
-          : "";
-      const parts = [
-        analysis.data.description,
-        ...(analysis.data.keyDetails ?? []),
-        analysis.data.extractedText
-          ? `画面文字：${analysis.data.extractedText}`
-          : ""
-      ].filter(Boolean);
-      return parts.length > 0
-        ? { finding: `${tsPrefix}${parts.join("；")}` }
-        : {};
+      const line = formatVisualFindingLine({
+        timestampSeconds: input.timestampSeconds,
+        description: analysis.data.description,
+        keyDetails: analysis.data.keyDetails,
+        keyPoints: analysis.data.keyPoints,
+        extractedText: analysis.data.extractedText
+      });
+      return line ? { finding: line } : {};
     } catch (err) {
       return {
         errorReason: err instanceof Error ? err.message : String(err)

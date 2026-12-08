@@ -381,25 +381,30 @@ export class ResearchRunner {
     query: string;
     digestEntry?: DigestEntryPayload;
     capture?: CaptureRecord;
+    digestContext?: ResearchDigestContext;
+    sourceTaskId?: string;
   }): Promise<TaskRecord> {
     const nowMs = this.clock.now().getTime();
     const taskId = `task_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
 
-    const digestContext: ResearchDigestContext | undefined = params.digestEntry
-      ? {
-          index: params.digestEntry.index,
-          captureId: params.digestEntry.captureId,
-          title: params.capture?.title ?? params.digestEntry.title,
-          summary: params.capture?.summary ?? params.digestEntry.summary,
-          originalLinks: params.capture
-            ? params.capture.originalLinks.map((l) => l.url)
-            : params.digestEntry.originalLinks,
-          rawAnnotations:
-            params.capture?.rawAnnotations ?? params.digestEntry.rawAnnotations,
-          keyPoints: params.capture?.keyPoints ?? params.digestEntry.keyPoints
-        }
-      : undefined;
+    const digestContext: ResearchDigestContext | undefined =
+      params.digestContext ??
+      (params.digestEntry
+        ? {
+            index: params.digestEntry.index,
+            captureId: params.digestEntry.captureId,
+            title: params.capture?.title ?? params.digestEntry.title,
+            summary: params.capture?.summary ?? params.digestEntry.summary,
+            originalLinks: params.capture
+              ? params.capture.originalLinks.map((l) => l.url)
+              : params.digestEntry.originalLinks,
+            rawAnnotations:
+              params.capture?.rawAnnotations ?? params.digestEntry.rawAnnotations,
+            keyPoints: params.capture?.keyPoints ?? params.digestEntry.keyPoints
+          }
+        : undefined);
 
+    const linkedCaptureId = params.capture?.id ?? params.digestEntry?.captureId;
     const title = buildResearchTitle(params.query, digestContext);
     const task = this.db.createTask({
       id: taskId,
@@ -413,10 +418,11 @@ export class ResearchRunner {
         ...(digestContext
           ? {
               digestEntryIndex: digestContext.index,
-              captureId: digestContext.captureId,
+              ...(linkedCaptureId ? { captureId: linkedCaptureId } : {}),
               seedLinks: digestContext.originalLinks
             }
           : {}),
+        ...(params.sourceTaskId ? { sourceTaskId: params.sourceTaskId } : {}),
         maxSteps: this.maxSteps,
         repeatFailureLimit: this.repeatFailureLimit,
         ...(this.dailyTokenBudget !== undefined
@@ -626,7 +632,7 @@ export class ResearchRunner {
           this.db.recordTaskStep({
             taskId: task.id,
             stepIndex: nextTraceStepIndex++,
-            action: "guardrail_stop",
+            stepType: "guardrail_stop",
             outcomeStatus: "aborted",
             outputSummary: failureReason,
             tokenUsageTotal: 0,
@@ -642,7 +648,7 @@ export class ResearchRunner {
           this.db.recordTaskStep({
             taskId: task.id,
             stepIndex: nextTraceStepIndex++,
-            action: "guardrail_stop",
+            stepType: "guardrail_stop",
             outcomeStatus: "aborted",
             outputSummary: failureReason,
             tokenUsageTotal: 0,
@@ -661,7 +667,7 @@ export class ResearchRunner {
           this.db.recordTaskStep({
             taskId: task.id,
             stepIndex: nextTraceStepIndex++,
-            action: "tool_call",
+            stepType: "tool_call",
             toolName: fallbackTc.toolName,
             toolArgs: fallbackTc.args,
             outcomeStatus: toolOutcome.status,
@@ -711,7 +717,7 @@ export class ResearchRunner {
           this.db.recordTaskStep({
             taskId: task.id,
             stepIndex: nextTraceStepIndex++,
-            action: "plan_finish",
+            stepType: "plan_finish",
             outcomeStatus: "ok",
             outputSummary: (planRes.data.summary ?? "调研完成").slice(0, 240),
             tokenUsageTotal: stepTokens,
@@ -731,7 +737,7 @@ export class ResearchRunner {
           this.db.recordTaskStep({
             taskId: task.id,
             stepIndex: nextTraceStepIndex++,
-            action: "tool_call",
+            stepType: "tool_call",
             toolName: tc.toolName,
             toolArgs: tc.args,
             outcomeStatus: toolOutcome.status,
@@ -769,7 +775,7 @@ export class ResearchRunner {
               this.db.recordTaskStep({
                 taskId: task.id,
                 stepIndex: nextTraceStepIndex++,
-                action: "guardrail_stop",
+                stepType: "guardrail_stop",
                 toolName: tc.toolName,
                 toolArgs: tc.args,
                 outcomeStatus: "aborted",
@@ -803,7 +809,7 @@ export class ResearchRunner {
       this.db.recordTaskStep({
         taskId: task.id,
         stepIndex: nextTraceStepIndex++,
-        action: "error",
+        stepType: "error",
         outcomeStatus: "error",
         outputSummary: failureReason,
         tokenUsageTotal: 0,
@@ -867,7 +873,7 @@ export class ResearchRunner {
         this.db.recordTaskStep({
           taskId: task.id,
           stepIndex: loopResult.nextTraceStepIndex,
-          action: "synthesize",
+          stepType: "synthesize",
           outcomeStatus: "ok",
           outputSummary: synthRes.data.summary.slice(0, 240),
           tokenUsageTotal: synthRes.usage.totalTokens,

@@ -51,7 +51,7 @@ export function parseChineseOrArabicNumber(raw: string): number | undefined {
 
 const REMINDER_VERB_REGEX = /(?:提醒我|叫我|闹钟提醒我|remind\s+me\s+to|remind\s+me)/i;
 const REMINDER_CUE_TIME_REGEX =
-  /(?:\d+\s*(?:秒|分钟?|小时|天)|半小时|半个?小时|今[天日早晚晨]|明[天日早晚]|后天|大后天|下?周[一二三四五六日天]|星期[一二三四五六日天]|上午|下午|中午|晚上|凌晨|早上|\d{1,2}\s*[:：]\s*\d{2}|\d{1,2}\s*[点时]|\d{4}[-/年]\d{1,2})/;
+  /(?:\d+\s*(?:秒|分钟?|小时|天)|半小时|半个?小时|今[天日早晚晨]|明[天日早晚]|后天|大后天|(?:下|这|本)?(?:周|星期|礼拜)[一二三四五六日天]|上午|下午|中午|晚上|凌晨|早上|\d{1,2}\s*[:：]\s*\d{2}|\d{1,2}\s*[点时]|\d{4}[-/年]\d{1,2}|\b(?:today|tonight|tomorrow)\b|\b\d{1,2}\s*(?:am|pm)\b|\bin\s+\d+\s*(?:secs?|seconds?|mins?|minutes?|hrs?|hours?|days?)\b|\b(?:next\s+)?(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b)/i;
 
 export function hasReminderDirectiveCue(text: string): boolean {
   const stripped = text.trim().replace(/^[?？/]+\s*/, "").trim();
@@ -66,6 +66,58 @@ interface DayAnchorMatch {
   explicitDate?: { year: number; monthIndex: number; day: number };
   dayOffset?: number;
   impliedPeriod?: DayPeriod;
+  rollWeekdayIfPassed?: boolean;
+}
+
+const CHINESE_WEEKDAYS: Record<string, number> = {
+  日: 0,
+  天: 0,
+  一: 1,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6
+};
+
+const ENGLISH_WEEKDAYS: Record<string, number> = {
+  sun: 0,
+  sunday: 0,
+  mon: 1,
+  monday: 1,
+  tue: 2,
+  tues: 2,
+  tuesday: 2,
+  wed: 3,
+  wednesday: 3,
+  thu: 4,
+  thur: 4,
+  thurs: 4,
+  thursday: 4,
+  fri: 5,
+  friday: 5,
+  sat: 6,
+  saturday: 6
+};
+
+function computeWeekdayDayOffset(
+  localNow: { year: number; monthIndex: number; day: number },
+  targetWeekday: number,
+  modifier: "next" | "this" | "upcoming"
+): number {
+  const nowWeekday = new Date(
+    Date.UTC(localNow.year, localNow.monthIndex, localNow.day)
+  ).getUTCDay();
+  const nowIso = (nowWeekday + 6) % 7;
+  const targetIso = (targetWeekday + 6) % 7;
+
+  if (modifier === "next") {
+    return 7 - nowIso + targetIso;
+  }
+  if (modifier === "this") {
+    return targetIso - nowIso;
+  }
+  return (targetWeekday - nowWeekday + 7) % 7;
 }
 
 function addLocalDays(
@@ -237,6 +289,52 @@ function parseDayAnchor(
     };
   }
 
+  const cnWeekdayMatch = segment.match(
+    /(下|这|本)?\s*(?:周|星期|礼拜)\s*([一二三四五六日天])/
+  );
+  if (cnWeekdayMatch) {
+    const prefix = cnWeekdayMatch[1];
+    const targetWeekday = CHINESE_WEEKDAYS[cnWeekdayMatch[2]];
+    if (targetWeekday !== undefined) {
+      const modifier =
+        prefix === "下" ? "next" : prefix === "这" || prefix === "本" ? "this" : "upcoming";
+      return {
+        matchedText: cnWeekdayMatch[0],
+        dayOffset: computeWeekdayDayOffset(localNow, targetWeekday, modifier),
+        rollWeekdayIfPassed: modifier === "upcoming"
+      };
+    }
+  }
+
+  const enRelativeDayMatch = segment.match(
+    /(?:\bon\s+)?\b(tomorrow|today|tonight)\b/i
+  );
+  if (enRelativeDayMatch) {
+    const token = enRelativeDayMatch[1].toLowerCase();
+    return {
+      matchedText: enRelativeDayMatch[0],
+      dayOffset: token === "tomorrow" ? 1 : 0,
+      ...(token === "tonight" ? { impliedPeriod: "pm" as const } : {})
+    };
+  }
+
+  const enWeekdayMatch = segment.match(
+    /(?:\bon\s+)?\b(?:(next|this)\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues|tue|wed|thurs|thur|thu|fri|sat|sun)\b/i
+  );
+  if (enWeekdayMatch) {
+    const modRaw = enWeekdayMatch[1]?.toLowerCase();
+    const targetWeekday = ENGLISH_WEEKDAYS[enWeekdayMatch[2].toLowerCase()];
+    if (targetWeekday !== undefined) {
+      const modifier =
+        modRaw === "next" ? "next" : modRaw === "this" ? "this" : "upcoming";
+      return {
+        matchedText: enWeekdayMatch[0],
+        dayOffset: computeWeekdayDayOffset(localNow, targetWeekday, modifier),
+        rollWeekdayIfPassed: modifier === "upcoming"
+      };
+    }
+  }
+
   return null;
 }
 
@@ -272,26 +370,52 @@ function parseTimeOfDay(segment: string): {
   hour: number;
   minute: number;
   matchedText: string;
+  period?: DayPeriod;
 } | null {
-  const colonMatch = segment.match(/(\d{1,2})\s*[:：]\s*(\d{2})/);
+  const colonMatch = segment.match(
+    /(?:\bat\s+)?(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*(am|pm)\b)?/i
+  );
   if (colonMatch) {
     const hour = Number.parseInt(colonMatch[1], 10);
     const minute = Number.parseInt(colonMatch[2], 10);
-    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      return { hour, minute, matchedText: colonMatch[0] };
+    const meridiem = colonMatch[3]?.toLowerCase();
+    const period: DayPeriod | undefined =
+      meridiem === "am" || meridiem === "pm" ? meridiem : undefined;
+    if (
+      hour >= 0 &&
+      hour <= 23 &&
+      minute >= 0 &&
+      minute <= 59 &&
+      (!period || (hour >= 1 && hour <= 12))
+    ) {
+      return {
+        hour,
+        minute,
+        matchedText: colonMatch[0],
+        ...(period ? { period } : {})
+      };
     }
   }
 
-  const dianMatch = segment.match(
+  const amPmMatch = segment.match(/(?:\bat\s+)?\b(\d{1,2})\s*(am|pm)\b/i);
+  if (amPmMatch) {
+    const hour = Number.parseInt(amPmMatch[1], 10);
+    const period = amPmMatch[2].toLowerCase() as DayPeriod;
+    if (hour >= 1 && hour <= 12) {
+      return { hour, minute: 0, matchedText: amPmMatch[0], period };
+    }
+  }
+
+  const hourMatch = segment.match(
     /(\d{1,2}|[零〇一二两三四五六七八九十]+)\s*[点时](?:\s*(半|一刻|三刻|整|(\d{1,2}|[零〇一二两三四五六七八九十]+)\s*分?))?/
   );
-  if (dianMatch) {
-    const hour = parseChineseOrArabicNumber(dianMatch[1]);
+  if (hourMatch) {
+    const hour = parseChineseOrArabicNumber(hourMatch[1]);
     if (hour === undefined || !Number.isInteger(hour) || hour < 0 || hour > 23) {
       return null;
     }
     let minute = 0;
-    const suffix = dianMatch[2];
+    const suffix = hourMatch[2];
     if (suffix === "半") {
       minute = 30;
     } else if (suffix === "一刻") {
@@ -300,8 +424,8 @@ function parseTimeOfDay(segment: string): {
       minute = 45;
     } else if (suffix === "整" || !suffix) {
       minute = 0;
-    } else if (dianMatch[3]) {
-      const parsedMinute = parseChineseOrArabicNumber(dianMatch[3]);
+    } else if (hourMatch[3]) {
+      const parsedMinute = parseChineseOrArabicNumber(hourMatch[3]);
       if (
         parsedMinute === undefined ||
         !Number.isInteger(parsedMinute) ||
@@ -312,7 +436,7 @@ function parseTimeOfDay(segment: string): {
       }
       minute = parsedMinute;
     }
-    return { hour, minute, matchedText: dianMatch[0] };
+    return { hour, minute, matchedText: hourMatch[0] };
   }
 
   return null;
@@ -377,7 +501,8 @@ function tryParseTimeSegment(
   }
   remainder = remainder.replace(timeOfDay.matchedText, " ").trim();
 
-  const effectivePeriod = periodMatch.period ?? dayAnchor?.impliedPeriod;
+  const effectivePeriod =
+    periodMatch.period ?? timeOfDay.period ?? dayAnchor?.impliedPeriod;
   const resolvedHour = applyPeriodToHour(timeOfDay.hour, effectivePeriod);
 
   let targetDate = dayAnchor?.explicitDate
@@ -397,6 +522,21 @@ function tryParseTimeSegment(
   // If no explicit date/day anchor was specified and the time today has already passed, roll to tomorrow
   if (!dayAnchor && triggerAtMs <= nowMs) {
     targetDate = addLocalDays(targetDate, 1);
+    triggerAtMs = localPartsToUtcMs(
+      {
+        ...targetDate,
+        hour: resolvedHour,
+        minute: timeOfDay.minute,
+        second: 0
+      },
+      timezoneOffsetMinutes
+    );
+  } else if (
+    dayAnchor?.rollWeekdayIfPassed &&
+    dayAnchor.dayOffset === 0 &&
+    triggerAtMs <= nowMs
+  ) {
+    targetDate = addLocalDays(targetDate, 7);
     triggerAtMs = localPartsToUtcMs(
       {
         ...targetDate,

@@ -14,7 +14,7 @@ const DEFAULT_QUIET_HOURS: QuietHoursConfig = {
 };
 const DEFAULT_DAILY_INTERRUPT_BUDGET = 2;
 const DEFAULT_SUMMARY_STYLE = "结论先行，提炼核心要点并结合当前关注领域给出判断";
-const EMPTY_PLACEHOLDER = "（暂无，可直接添加条目或通过对话增删）";
+const EMPTY_PLACEHOLDER = "（暂无，可直接添加条目或通过 Directive 指令增删）";
 const MIN_CAUTIOUS_CONFIDENCE = 0.85;
 const MAX_AUTO_UPDATES_PER_CAPTURE = 2;
 export const GENERIC_PROFILE_TOPICS = new Set([
@@ -669,7 +669,7 @@ export class ProfileStore {
 
     const { profile, extraSections } = this.loadDocument();
     const timestamp = this.clock.now().toISOString();
-    const reason = `Owner 对话指令（${rawText.trim().replace(/^[?？/]+\s*/, "")}）`;
+    const reason = `Owner Directive 指令（${rawText.trim().replace(/^[?？/]+\s*/, "")}）`;
 
     switch (parsed.kind) {
       case "add_interest": {

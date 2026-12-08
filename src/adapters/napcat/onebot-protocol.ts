@@ -1,9 +1,14 @@
+import {
+  formatDeferredNotificationNodeText,
+  formatDigestEntryText,
+  formatDigestHeader,
+  formatInProgressFooter
+} from "../../digest/digest-formatter.js";
 import type {
   ChannelAttachment,
   ChannelInboundMessage,
   ChannelMessageSegment,
   ChannelTarget,
-  DigestEntryPayload,
   DigestForwardPayload
 } from "../../domain/types.js";
 
@@ -404,49 +409,6 @@ export interface OneBotSendPrivateForwardMsgParams {
   messages: OneBotForwardNode[];
 }
 
-function formatForwardEntryNodeText(entry: DigestEntryPayload): string {
-  const titlePart = entry.title ? ` ${entry.title}` : "";
-  const lines: string[] = [
-    `#${entry.index}${titlePart}`,
-    `原链：${entry.originalLinks.length > 0 ? entry.originalLinks.join(" | ") : "无（纯文本记录）"}`
-  ];
-  if (entry.worthWatching) {
-    lines.push(`值不值得看：${entry.worthWatching}`);
-  }
-  const qualityTag =
-    entry.extractionQuality === "limited"
-      ? entry.extractionError
-        ? ` [提取受限（${entry.extractionError}），已保留原链与批注]`
-        : " [提取受限，已保留原链与批注]"
-      : "";
-  lines.push(`核心摘要：${entry.summary}${qualityTag}`);
-  if (entry.keyPoints.length > 0) {
-    lines.push("核心要点：");
-    for (const point of entry.keyPoints) {
-      lines.push(`- ${point}`);
-    }
-  }
-  lines.push(
-    `原始批注：${entry.rawAnnotations.length > 0 ? entry.rawAnnotations.join(" / ") : "无"}`
-  );
-  if (entry.relatedCaptures.length > 0) {
-    const relatedSummary = entry.relatedCaptures
-      .map((rel) => {
-        const prefix =
-          rel.relation === "contradiction"
-            ? "[观点冲突] "
-            : rel.relation === "continuation"
-              ? "[延伸关联] "
-              : "";
-        const label = rel.title ?? rel.captureId;
-        return `${prefix}${label}（${rel.reason}）`;
-      })
-      .join("；");
-    lines.push(`历史关联：${relatedSummary}`);
-  }
-  return lines.join("\n");
-}
-
 function createTextForwardNode(
   userId: string,
   nickname: string,
@@ -474,16 +436,17 @@ export function buildSendPrivateForwardMsgParams(
       ? configuredSelfId
       : String(targetUserId);
   const nickname = toNonEmptyString(options?.nickname) ?? "Kokoro";
+  const deferred = payload.deferredNotifications ?? [];
 
   const nodes: OneBotForwardNode[] = [];
-  if (payload.entries.length === 0) {
+  if (payload.entries.length === 0 && deferred.length === 0) {
     nodes.push(createTextForwardNode(nodeUserId, nickname, payload.renderedText));
   } else {
     nodes.push(
       createTextForwardNode(
         nodeUserId,
         nickname,
-        `Kokoro Digest（本次新增 ${payload.entries.length} 条）`
+        formatDigestHeader(payload.entries.length, deferred.length)
       )
     );
     for (const entry of payload.entries) {
@@ -491,18 +454,29 @@ export function buildSendPrivateForwardMsgParams(
         createTextForwardNode(
           nodeUserId,
           nickname,
-          formatForwardEntryNodeText(entry)
+          formatDigestEntryText(entry)
+        )
+      );
+    }
+    for (let i = 0; i < deferred.length; i++) {
+      nodes.push(
+        createTextForwardNode(
+          nodeUserId,
+          nickname,
+          formatDeferredNotificationNodeText(
+            deferred[i],
+            payload.entries.length + 1 + i
+          )
         )
       );
     }
     if (payload.inProgressItems.length > 0) {
-      const footerLines = ["仍在处理中（完成后将自动归入下一次 Digest）："];
-      for (const item of payload.inProgressItems) {
-        footerLines.push(`- ${item.preview}`);
+      const footerText = formatInProgressFooter(payload.inProgressItems)
+        .join("\n")
+        .trim();
+      if (footerText) {
+        nodes.push(createTextForwardNode(nodeUserId, nickname, footerText));
       }
-      nodes.push(
-        createTextForwardNode(nodeUserId, nickname, footerLines.join("\n"))
-      );
     }
   }
 

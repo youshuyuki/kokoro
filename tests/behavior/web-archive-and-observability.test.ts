@@ -707,7 +707,7 @@ describe("Kokoro read-only Web Archive & Observability Console behavior", () => 
     const taskWithSteps = (await stepsRes.json()) as TaskWithStepsDto;
     expect(taskWithSteps.id).toBe(researchTask!.id);
     expect(taskWithSteps.steps.some((s) => s.toolName === "web_search")).toBe(true);
-    expect(taskWithSteps.steps.some((s) => s.action === "synthesize")).toBe(true);
+    expect(taskWithSteps.steps.some((s) => s.stepType === "synthesize")).toBe(true);
 
     // Advance 2 hours (reminder fires + soft intent decays) and pull Digest
     await clock.advanceByAsync(2 * 60 * 60 * 1000);

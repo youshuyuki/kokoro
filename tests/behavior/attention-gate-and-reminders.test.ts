@@ -876,4 +876,80 @@ describe("Kokoro AttentionGate and explicit reminders behavior", () => {
 
     await runtime2.stop();
   });
+
+  test("parses Chinese weekdays, English relative times, and ISO dates for explicit reminders and uses configured defaultChannelId when no prior inbound exists", async () => {
+    const dataDir = createTempDataDir();
+    const sqlitePath = path.join(dataDir, "kokoro.db");
+    // Tuesday 2026-12-08 10:00:00 in UTC+8 (2026-12-08T02:00:00.000Z)
+    const clock = new VirtualClock(Date.UTC(2026, 11, 8, 2, 0, 0));
+    const channel = new FakeChannelPort(clock);
+    const modelGateway = new FakeModelGateway();
+    const externalTools = new FakeExternalToolsPort();
+
+    const runtime = registerRuntime(
+      createKokoroRuntime(
+        { channel, modelGateway, externalTools, clock },
+        {
+          ownerIds: ["owner-1"],
+          defaultChannelId: "qq-napcat",
+          dataDir,
+          sqlitePath,
+          debounceMs: 30_000,
+          timezoneOffsetMinutes: 480
+        }
+      )
+    );
+
+    await runtime.start();
+
+    // Before any inbound message, submitTaskOutcome uses configured defaultChannelId (no hardcoded qq-personal)
+    await runtime.submitTaskOutcome({
+      sourceType: "high_signal_alert",
+      taskId: "default-target-check",
+      messageText: "测试默认通道投递",
+      highSignal: true
+    });
+    expect(channel.sentTexts).toHaveLength(1);
+    expect(channel.sentTexts[0].target.channelId).toBe("qq-napcat");
+
+    // 1. Chinese next weekday: 下周一上午9点 -> Monday 2026-12-14 09:00
+    await channel.emitInbound({
+      messageId: "rem-next-mon",
+      text: "下周一上午9点提醒我看文档"
+    });
+    // 2. Chinese current/upcoming weekday: 周五晚上8点 -> Friday 2026-12-11 20:00
+    await channel.emitInbound({
+      messageId: "rem-fri",
+      text: "周五晚上8点提醒我发周报"
+    });
+    // 3. English relative day + am/pm: tomorrow 9am -> Wednesday 2026-12-09 09:00
+    await channel.emitInbound({
+      messageId: "rem-en-tomorrow",
+      text: "tomorrow 9am remind me to check deploy"
+    });
+    // 4. ISO date + 24h time: 2026-12-10 14:30
+    await channel.emitInbound({
+      messageId: "rem-iso-date",
+      text: "2026-12-10 14:30 提醒我参加评审"
+    });
+    await runtime.whenIdle();
+
+    expect(channel.sentTexts).toHaveLength(5);
+    expect(channel.sentTexts[1].text).toContain("2026-12-14 09:00");
+    expect(channel.sentTexts[1].text).toContain("看文档");
+    expect(channel.sentTexts[2].text).toContain("2026-12-11 20:00");
+    expect(channel.sentTexts[2].text).toContain("发周报");
+    expect(channel.sentTexts[3].text).toContain("2026-12-09 09:00");
+    expect(channel.sentTexts[3].text).toContain("check deploy");
+    expect(channel.sentTexts[4].text).toContain("2026-12-10 14:30");
+    expect(channel.sentTexts[4].text).toContain("参加评审");
+
+    // Advance to 2026-12-09 09:00 -> English tomorrow 9am reminder fires
+    await clock.advanceByAsync(23 * 60 * 60 * 1000);
+    await runtime.whenIdle();
+    expect(channel.sentTexts).toHaveLength(6);
+    expect(channel.sentTexts[5].text).toContain("check deploy");
+
+    await runtime.stop();
+  });
 });

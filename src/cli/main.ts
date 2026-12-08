@@ -8,6 +8,7 @@ import {
 } from "../adapters/openai/openai-model-gateway.js";
 import type { YtdlpToolsOptions } from "../adapters/bilibili/ytdlp-tools.js";
 import { createDefaultExternalTools } from "../adapters/web/http-web-fetcher.js";
+import type { HttpWebSearcherOptions } from "../adapters/web/http-web-searcher.js";
 import type { KokoroRuntime, WebConsoleOptions } from "../domain/types.js";
 import { systemClock } from "../ports/clock.js";
 import { createKokoroRuntime } from "../runtime/create-runtime.js";
@@ -33,6 +34,7 @@ export interface KokoroLiveConfig {
     YtdlpToolsOptions,
     "ytdlpPath" | "ffmpegPath" | "cookiesFile" | "timeoutMs" | "tempDir"
   >;
+  webSearch?: Pick<HttpWebSearcherOptions, "searchUrl" | "apiKey" | "timeoutMs">;
   web?: WebConsoleOptions;
 }
 
@@ -239,6 +241,21 @@ export function loadKokoroLiveConfig(
         }
       : undefined;
 
+  const webSearchUrl = readOptionalEnv(env, "KOKORO_WEB_SEARCH_URL");
+  const webSearchApiKey = readOptionalEnv(env, "KOKORO_WEB_SEARCH_API_KEY");
+  const rawWebSearchTimeout = readOptionalEnv(env, "KOKORO_WEB_SEARCH_TIMEOUT_MS");
+  const webSearchTimeoutMs = rawWebSearchTimeout
+    ? parseOptionalPositiveIntEnv(rawWebSearchTimeout, "KOKORO_WEB_SEARCH_TIMEOUT_MS")
+    : undefined;
+  const webSearchConfig =
+    webSearchUrl || webSearchApiKey || webSearchTimeoutMs !== undefined
+      ? {
+          ...(webSearchUrl ? { searchUrl: webSearchUrl } : {}),
+          ...(webSearchApiKey ? { apiKey: webSearchApiKey } : {}),
+          ...(webSearchTimeoutMs !== undefined ? { timeoutMs: webSearchTimeoutMs } : {})
+        }
+      : undefined;
+
   return {
     ownerIds,
     dataDir,
@@ -270,6 +287,7 @@ export function loadKokoroLiveConfig(
       ...(asrConfig ? { asr: asrConfig } : {})
     },
     ...(ytdlpConfig ? { ytdlp: ytdlpConfig } : {}),
+    ...(webSearchConfig ? { webSearch: webSearchConfig } : {}),
     ...(web ? { web } : {})
   };
 }
@@ -277,7 +295,10 @@ export function loadKokoroLiveConfig(
 export function createLiveKokoroRuntimeFromConfig(
   config: KokoroLiveConfig
 ): KokoroRuntime {
-  const channel = new NapCatChannel(config.napcat);
+  const channel = new NapCatChannel({
+    ...config.napcat,
+    retryOnInitialConnect: true
+  });
   const modelGateway = new OpenAIModelGateway(config.openai);
 
   return createKokoroRuntime(
@@ -288,12 +309,16 @@ export function createLiveKokoroRuntimeFromConfig(
         ytdlp: {
           ...(config.ytdlp ?? {}),
           tempDir: config.ytdlp?.tempDir ?? path.join(config.dataDir, "tmp")
-        }
+        },
+        ...(config.webSearch ? { webSearch: config.webSearch } : {})
       }),
       clock: systemClock
     },
     {
       ownerIds: config.ownerIds,
+      ...(config.napcat.channelId
+        ? { defaultChannelId: config.napcat.channelId }
+        : {}),
       dataDir: config.dataDir,
       sqlitePath: config.sqlitePath,
       workspaceDir: config.workspaceDir,
@@ -352,7 +377,7 @@ export async function runCli(
   const webAddress = runtime.getWebAddress();
   const webSuffix = webAddress ? ` Web console at ${webAddress.url}.` : "";
   console.log(
-    `${formatStartupBanner()} Connected NapCat (${config.napcat.wsUrl}) for owners [${config.ownerIds.join(", ")}].${webSuffix}`
+    `${formatStartupBanner()} NapCat WebSocket target (${config.napcat.wsUrl}) for owners [${config.ownerIds.join(", ")}].${webSuffix}`
   );
 
   const shutdown = async () => {
