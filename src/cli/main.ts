@@ -1,4 +1,140 @@
+import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { NapCatChannel, type NapCatChannelOptions } from "../adapters/napcat/napcat-channel.js";
+import {
+  OpenAIModelGateway,
+  type OpenAIModelGatewayConfig
+} from "../adapters/openai/openai-model-gateway.js";
+import type { KokoroRuntime } from "../domain/types.js";
+import { systemClock } from "../ports/clock.js";
+import { createNoopExternalTools } from "../ports/external-tools.js";
+import { createKokoroRuntime } from "../runtime/create-runtime.js";
+
+export interface KokoroLiveConfig {
+  ownerIds: string[];
+  dataDir: string;
+  sqlitePath?: string;
+  workspaceDir?: string;
+  debounceMs: number;
+  napcat: Pick<NapCatChannelOptions, "wsUrl" | "accessToken" | "selfId" | "channelId">;
+  openai: Pick<OpenAIModelGatewayConfig, "router" | "main">;
+}
+
+function readOptionalEnv(
+  env: NodeJS.ProcessEnv,
+  key: string
+): string | undefined {
+  const value = env[key]?.trim();
+  return value && value.length > 0 ? value : undefined;
+}
+
+function parseOwnerIds(raw: string | undefined): string[] {
+  const ids = (raw ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+  if (ids.length === 0) {
+    throw new Error(
+      "Missing required environment variable KOKORO_OWNER_IDS (comma-separated QQ IDs)."
+    );
+  }
+  return ids;
+}
+
+function parseDebounceMs(raw: string | undefined): number {
+  if (!raw) {
+    return 45_000;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new RangeError(`Invalid KOKORO_DEBOUNCE_MS: ${raw}`);
+  }
+  return parsed;
+}
+
+function resolveRequiredApiKey(
+  env: NodeJS.ProcessEnv,
+  tierKey: string,
+  sharedKey: string
+): string {
+  const key = readOptionalEnv(env, tierKey) ?? readOptionalEnv(env, sharedKey);
+  if (!key) {
+    throw new Error(
+      `Missing required API key environment variable ${tierKey} (or ${sharedKey}).`
+    );
+  }
+  return key;
+}
+
+export function loadKokoroLiveConfig(
+  env: NodeJS.ProcessEnv = process.env
+): KokoroLiveConfig {
+  const ownerIds = parseOwnerIds(readOptionalEnv(env, "KOKORO_OWNER_IDS"));
+  const dataDir =
+    readOptionalEnv(env, "KOKORO_DATA_DIR") ?? path.join(process.cwd(), "data");
+  const sqlitePath = readOptionalEnv(env, "KOKORO_SQLITE_PATH");
+  const workspaceDir = readOptionalEnv(env, "KOKORO_WORKSPACE_DIR");
+  const debounceMs = parseDebounceMs(readOptionalEnv(env, "KOKORO_DEBOUNCE_MS"));
+
+  const sharedBaseUrl =
+    readOptionalEnv(env, "OPENAI_BASE_URL") ?? "https://api.openai.com/v1";
+
+  return {
+    ownerIds,
+    dataDir,
+    sqlitePath,
+    workspaceDir,
+    debounceMs,
+    napcat: {
+      wsUrl: readOptionalEnv(env, "ONEBOT_WS_URL") ?? "ws://127.0.0.1:3001",
+      accessToken: readOptionalEnv(env, "ONEBOT_ACCESS_TOKEN"),
+      selfId: readOptionalEnv(env, "ONEBOT_SELF_ID"),
+      channelId: readOptionalEnv(env, "ONEBOT_CHANNEL_ID") ?? "qq-napcat"
+    },
+    openai: {
+      router: {
+        baseUrl: readOptionalEnv(env, "KOKORO_ROUTER_BASE_URL") ?? sharedBaseUrl,
+        apiKey: resolveRequiredApiKey(env, "KOKORO_ROUTER_API_KEY", "OPENAI_API_KEY"),
+        model: readOptionalEnv(env, "KOKORO_ROUTER_MODEL") ?? "gpt-4o-mini"
+      },
+      main: {
+        baseUrl: readOptionalEnv(env, "KOKORO_MAIN_BASE_URL") ?? sharedBaseUrl,
+        apiKey: resolveRequiredApiKey(env, "KOKORO_MAIN_API_KEY", "OPENAI_API_KEY"),
+        model: readOptionalEnv(env, "KOKORO_MAIN_MODEL") ?? "gpt-4o"
+      }
+    }
+  };
+}
+
+export function createLiveKokoroRuntimeFromConfig(
+  config: KokoroLiveConfig
+): KokoroRuntime {
+  const channel = new NapCatChannel(config.napcat);
+  const modelGateway = new OpenAIModelGateway(config.openai);
+
+  return createKokoroRuntime(
+    {
+      channel,
+      modelGateway,
+      externalTools: createNoopExternalTools(),
+      clock: systemClock
+    },
+    {
+      ownerIds: config.ownerIds,
+      dataDir: config.dataDir,
+      sqlitePath: config.sqlitePath,
+      workspaceDir: config.workspaceDir,
+      debounceMs: config.debounceMs
+    }
+  );
+}
+
+export function createLiveKokoroRuntime(
+  env: NodeJS.ProcessEnv = process.env
+): KokoroRuntime {
+  const config = loadKokoroLiveConfig(env);
+  return createLiveKokoroRuntimeFromConfig(config);
+}
 
 export function formatStartupBanner(): string {
   return [
@@ -7,9 +143,35 @@ export function formatStartupBanner(): string {
   ].join(" ");
 }
 
+export async function runCli(
+  env: NodeJS.ProcessEnv = process.env
+): Promise<KokoroRuntime> {
+  const config = loadKokoroLiveConfig(env);
+  const runtime = createLiveKokoroRuntimeFromConfig(config);
+  await runtime.start();
+  console.log(
+    `${formatStartupBanner()} Connected NapCat (${config.napcat.wsUrl}) for owners [${config.ownerIds.join(", ")}].`
+  );
+
+  const shutdown = async () => {
+    await runtime.stop();
+  };
+  process.once("SIGINT", () => {
+    void shutdown().finally(() => process.exit(0));
+  });
+  process.once("SIGTERM", () => {
+    void shutdown().finally(() => process.exit(0));
+  });
+
+  return runtime;
+}
+
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  console.log(formatStartupBanner());
+  runCli().catch((err) => {
+    console.error("[kokoro] Failed to start live runtime:", err);
+    process.exitCode = 1;
+  });
 }

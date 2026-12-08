@@ -34,11 +34,17 @@ export class InboundAggregator {
 
     if (existing) {
       this.clock.clearTimeout(existing.timerId);
-      existing.messages.push(message);
-      existing.timerId = this.clock.setTimeout(() => {
+      const lastMessage = existing.messages[existing.messages.length - 1];
+      const timestampGapMs = Math.abs(message.timestampMs - lastMessage.timestampMs);
+      if (timestampGapMs > this.debounceMs) {
         this.flushConversation(conversationKey);
-      }, this.debounceMs);
-      return;
+      } else {
+        existing.messages.push(message);
+        existing.timerId = this.clock.setTimeout(() => {
+          this.flushConversation(conversationKey);
+        }, this.debounceMs);
+        return;
+      }
     }
 
     const batch: PendingBatch = {
@@ -49,6 +55,21 @@ export class InboundAggregator {
       }, this.debounceMs)
     };
     this.pendingByConversation.set(conversationKey, batch);
+  }
+
+  flushExpired(nowMs: number): void {
+    for (const [conversationKey, batch] of [...this.pendingByConversation.entries()]) {
+      const lastMessage = batch.messages[batch.messages.length - 1];
+      const elapsedMs = Math.max(0, nowMs - lastMessage.timestampMs);
+      this.clock.clearTimeout(batch.timerId);
+      if (elapsedMs >= this.debounceMs) {
+        this.flushConversation(conversationKey);
+      } else {
+        batch.timerId = this.clock.setTimeout(() => {
+          this.flushConversation(conversationKey);
+        }, this.debounceMs - elapsedMs);
+      }
+    }
   }
 
   hasPendingMessage(channelId: string, messageId: string): boolean {
