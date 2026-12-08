@@ -7,6 +7,7 @@ services:
       - NAPCAT_UID=${NAPCAT_UID:-1000}
       - NAPCAT_GID=${NAPCAT_GID:-1000}
       - ACCOUNT=${QQ_ACCOUNT:-}
+      - NAPCAT_QUICK_ACCOUNT=${QQ_ACCOUNT:-}
       - WS_ENABLE=true
       - WEBUI_TOKEN=${NAPCAT_WEBUI_TOKEN:-}
     ports:
