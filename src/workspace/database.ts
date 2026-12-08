@@ -12,6 +12,7 @@ import type {
   CaptureSourceItem,
   ChannelInboundMessage,
   ChannelTarget,
+  DailyTokenSpendSummary,
   DigestDeferredNotification,
   DigestEntryPayload,
   DigestSnapshot,
@@ -19,9 +20,13 @@ import type {
   RelatedCaptureReference,
   TaskKind,
   TaskRecord,
-  TaskStatus
+  TaskStatus,
+  TaskStepOutcomeStatus,
+  TaskStepRecord,
+  TokenSpendTotals
 } from "../domain/types.js";
 import type { TokenUsage } from "../ports/model-gateway.js";
+import { localPartsToUtcMs, toLocalTimeParts } from "../time/local-time.js";
 
 export interface CreateCaptureParams {
   id: string;
@@ -103,6 +108,18 @@ export interface CreateTaskParams {
   triggerAtMs?: number;
   target: ChannelTarget;
   metadata?: Record<string, unknown>;
+  createdAtMs: number;
+}
+
+export interface RecordTaskStepParams {
+  taskId: string;
+  stepIndex: number;
+  action: string;
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  outcomeStatus: TaskStepOutcomeStatus;
+  outputSummary: string;
+  tokenUsageTotal: number;
   createdAtMs: number;
 }
 
@@ -192,14 +209,52 @@ interface CaptureRow {
   digested_at_ms: number | null;
 }
 
+interface TaskStepRow {
+  id: number;
+  task_id: string;
+  step_index: number;
+  action: string;
+  tool_name: string | null;
+  tool_args_json: string | null;
+  outcome_status: TaskStepOutcomeStatus;
+  output_summary: string;
+  token_usage_total: number;
+  created_at_ms: number;
+}
+
 export interface UsageRecord {
   id: number;
   operation: string;
+  tier?: string;
   model?: string;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   createdAtMs: number;
+}
+
+function resolveOperationTier(operation: string, explicitTier?: string): string {
+  if (explicitTier && explicitTier.trim().length > 0) {
+    return explicitTier.trim();
+  }
+  switch (operation) {
+    case "classifyIntent":
+    case "evaluateAttention":
+    case "parseReminder":
+    case "extractProfileUpdates":
+    case "evaluateRelatedCaptures":
+      return "router";
+    case "digestCapture":
+    case "analyzeImage":
+    case "replyDirective":
+    case "planResearchStep":
+    case "synthesizeResearch":
+      return "main";
+    case "transcribeAudio":
+      return "asr";
+    default:
+      return "other";
+  }
 }
 
 export class WorkspaceDatabase {
@@ -300,6 +355,7 @@ export class WorkspaceDatabase {
       CREATE TABLE IF NOT EXISTS usage_records (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         operation TEXT NOT NULL,
+        tier TEXT,
         model TEXT,
         input_tokens INTEGER NOT NULL,
         output_tokens INTEGER NOT NULL,
@@ -325,6 +381,22 @@ export class WorkspaceDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_tasks_kind_status_trigger
         ON tasks (kind, status, trigger_at_ms);
+
+      CREATE TABLE IF NOT EXISTS task_steps (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        tool_name TEXT,
+        tool_args_json TEXT,
+        outcome_status TEXT NOT NULL,
+        output_summary TEXT NOT NULL,
+        token_usage_total INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_steps_task_step
+        ON task_steps (task_id, step_index ASC, id ASC);
 
       CREATE TABLE IF NOT EXISTS attention_gate_logs (
         id TEXT PRIMARY KEY,
@@ -368,6 +440,7 @@ export class WorkspaceDatabase {
     `);
 
     this.migrateCaptureColumns();
+    this.migrateUsageColumns();
     this.ensureTrigramFtsTable();
 
     const maxSeqRow = this.db
@@ -381,7 +454,17 @@ export class WorkspaceDatabase {
     this.ensureMetaDefault("digest_bookmark_seq", "0");
     this.db
       .prepare("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)")
-      .run("schema_version", "3");
+      .run("schema_version", "4");
+  }
+
+  private migrateUsageColumns(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(usage_records)")
+      .all() as Array<{ name: string }>;
+    const columnNames = new Set(columns.map((c) => c.name));
+    if (!columnNames.has("tier")) {
+      this.db.exec("ALTER TABLE usage_records ADD COLUMN tier TEXT;");
+    }
   }
 
   private migrateCaptureColumns(): void {
@@ -515,7 +598,7 @@ export class WorkspaceDatabase {
 
   recordInboundMessage(
     message: ChannelInboundMessage,
-    classification: "pending" | "capture" | "directive" | "digest_pull",
+    classification: "pending" | "capture" | "directive" | "digest_pull" | "soft_intent",
     createdAtMs: number,
     captureId?: string
   ): boolean {
@@ -1002,16 +1085,19 @@ export class WorkspaceDatabase {
   recordUsage(
     operation: string,
     usage: TokenUsage,
-    createdAtMs: number
+    createdAtMs: number,
+    tier?: string
   ): void {
+    const resolvedTier = resolveOperationTier(operation, tier);
     this.db
       .prepare(`
         INSERT INTO usage_records (
-          operation, model, input_tokens, output_tokens, total_tokens, created_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?)
+          operation, tier, model, input_tokens, output_tokens, total_tokens, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         operation,
+        resolvedTier,
         usage.model ?? null,
         usage.inputTokens,
         usage.outputTokens,
@@ -1023,13 +1109,14 @@ export class WorkspaceDatabase {
   listUsageRecords(): UsageRecord[] {
     const rows = this.db
       .prepare(`
-        SELECT id, operation, model, input_tokens, output_tokens, total_tokens, created_at_ms
+        SELECT id, operation, tier, model, input_tokens, output_tokens, total_tokens, created_at_ms
         FROM usage_records
         ORDER BY id ASC
       `)
       .all() as Array<{
       id: number;
       operation: string;
+      tier: string | null;
       model: string | null;
       input_tokens: number;
       output_tokens: number;
@@ -1040,12 +1127,96 @@ export class WorkspaceDatabase {
     return rows.map((row) => ({
       id: row.id,
       operation: row.operation,
+      tier: resolveOperationTier(row.operation, row.tier ?? undefined),
       model: row.model ?? undefined,
       inputTokens: row.input_tokens,
       outputTokens: row.output_tokens,
       totalTokens: row.total_tokens,
       createdAtMs: row.created_at_ms
     }));
+  }
+
+  getDailyTokenSpend(
+    dayKey?: string,
+    timezoneOffsetMinutes?: number
+  ): DailyTokenSpendSummary {
+    const offset =
+      timezoneOffsetMinutes !== undefined
+        ? Math.trunc(timezoneOffsetMinutes)
+        : -new Date().getTimezoneOffset();
+    const resolvedDayKey =
+      dayKey?.trim() || toLocalTimeParts(Date.now(), offset).dayKey;
+    const match = resolvedDayKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match) {
+      throw new RangeError(`Invalid dayKey format (expected YYYY-MM-DD): ${resolvedDayKey}`);
+    }
+    const year = Number.parseInt(match[1], 10);
+    const month = Number.parseInt(match[2], 10);
+    const day = Number.parseInt(match[3], 10);
+    const startMs = localPartsToUtcMs(
+      { year, monthIndex: month - 1, day, hour: 0, minute: 0, second: 0 },
+      offset
+    );
+    const endMs = startMs + 86_400_000;
+
+    const rows = this.db
+      .prepare(`
+        SELECT operation, tier, input_tokens, output_tokens, total_tokens
+        FROM usage_records
+        WHERE created_at_ms >= ? AND created_at_ms < ?
+        ORDER BY id ASC
+      `)
+      .all(startMs, endMs) as Array<{
+      operation: string;
+      tier: string | null;
+      input_tokens: number;
+      output_tokens: number;
+      total_tokens: number;
+    }>;
+
+    const byOperation: Record<string, TokenSpendTotals> = {};
+    const byTier: Record<string, TokenSpendTotals> = {};
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalTokens = 0;
+    let callCount = 0;
+
+    const addBucket = (
+      map: Record<string, TokenSpendTotals>,
+      key: string,
+      row: { input_tokens: number; output_tokens: number; total_tokens: number }
+    ) => {
+      const bucket = map[key] ?? {
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        callCount: 0
+      };
+      bucket.inputTokens += row.input_tokens;
+      bucket.outputTokens += row.output_tokens;
+      bucket.totalTokens += row.total_tokens;
+      bucket.callCount += 1;
+      map[key] = bucket;
+    };
+
+    for (const row of rows) {
+      inputTokens += row.input_tokens;
+      outputTokens += row.output_tokens;
+      totalTokens += row.total_tokens;
+      callCount += 1;
+      addBucket(byOperation, row.operation, row);
+      addBucket(byTier, resolveOperationTier(row.operation, row.tier ?? undefined), row);
+    }
+
+    return {
+      dayKey: resolvedDayKey,
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      callCount,
+      byOperation,
+      byTier
+    };
   }
 
   private mapCaptureRow(row: CaptureRow): CaptureRecord {
@@ -1338,6 +1509,133 @@ export class WorkspaceDatabase {
       )
       .run(resultText ?? null, completedAtMs, completedAtMs, taskId);
     return Number(result.changes) > 0;
+  }
+
+  updateTaskOutcome(params: {
+    taskId: string;
+    status: TaskStatus;
+    resultText?: string;
+    metadata?: Record<string, unknown>;
+    updatedAtMs: number;
+    completedAtMs?: number;
+  }): TaskRecord | undefined {
+    this.db
+      .prepare(
+        `UPDATE tasks
+         SET status = ?,
+             result_text = COALESCE(?, result_text),
+             metadata_json = COALESCE(?, metadata_json),
+             updated_at_ms = ?,
+             completed_at_ms = COALESCE(?, completed_at_ms)
+         WHERE id = ?`
+      )
+      .run(
+        params.status,
+        params.resultText ?? null,
+        params.metadata ? JSON.stringify(params.metadata) : null,
+        params.updatedAtMs,
+        params.completedAtMs ?? null,
+        params.taskId
+      );
+    return this.getTaskById(params.taskId);
+  }
+
+  listScheduledSoftIntents(): TaskRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tasks
+         WHERE kind = 'soft_intent' AND status = 'scheduled'
+         ORDER BY COALESCE(trigger_at_ms, 0) ASC, created_at_ms ASC`
+      )
+      .all() as unknown as TaskRow[];
+    return rows.map((row) => this.mapTaskRow(row));
+  }
+
+  markSoftIntentDecayedIfDue(taskId: string, nowMs: number): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE tasks
+         SET status = 'decayed',
+             result_text = COALESCE(result_text, '已过衰减期自动静默归档'),
+             updated_at_ms = ?,
+             completed_at_ms = ?
+         WHERE id = ?
+           AND kind = 'soft_intent'
+           AND status = 'scheduled'
+           AND (trigger_at_ms IS NULL OR trigger_at_ms <= ?)`
+      )
+      .run(nowMs, nowMs, taskId, nowMs);
+    return Number(result.changes) > 0;
+  }
+
+  refreshSoftIntentTrigger(
+    taskId: string,
+    triggerAtMs: number,
+    updatedAtMs: number
+  ): TaskRecord | undefined {
+    this.db
+      .prepare(
+        `UPDATE tasks
+         SET trigger_at_ms = ?,
+             updated_at_ms = ?
+         WHERE id = ? AND kind = 'soft_intent' AND status = 'scheduled'`
+      )
+      .run(triggerAtMs, updatedAtMs, taskId);
+    return this.getTaskById(taskId);
+  }
+
+  recordTaskStep(params: RecordTaskStepParams): TaskStepRecord {
+    const result = this.db
+      .prepare(
+        `INSERT INTO task_steps (
+          task_id, step_index, action, tool_name, tool_args_json,
+          outcome_status, output_summary, token_usage_total, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        params.taskId,
+        params.stepIndex,
+        params.action,
+        params.toolName ?? null,
+        params.toolArgs ? JSON.stringify(params.toolArgs) : null,
+        params.outcomeStatus,
+        params.outputSummary,
+        params.tokenUsageTotal,
+        params.createdAtMs
+      );
+    const id = Number(result.lastInsertRowid);
+    const row = this.db
+      .prepare("SELECT * FROM task_steps WHERE id = ?")
+      .get(id) as unknown as TaskStepRow;
+    return this.mapTaskStepRow(row);
+  }
+
+  listTaskSteps(taskId: string): TaskStepRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM task_steps
+         WHERE task_id = ?
+         ORDER BY step_index ASC, id ASC`
+      )
+      .all(taskId) as unknown as TaskStepRow[];
+    return rows.map((row) => this.mapTaskStepRow(row));
+  }
+
+  private mapTaskStepRow(row: TaskStepRow): TaskStepRecord {
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      stepIndex: row.step_index,
+      action: row.action,
+      toolName: row.tool_name ?? undefined,
+      toolArgs: row.tool_args_json
+        ? (JSON.parse(row.tool_args_json) as Record<string, unknown>)
+        : undefined,
+      outcomeStatus: row.outcome_status,
+      outputSummary: row.output_summary,
+      tokenUsageTotal: row.token_usage_total,
+      createdAtMs: row.created_at_ms
+    };
   }
 
   getDailyInterruptCount(dayKey: string): number {

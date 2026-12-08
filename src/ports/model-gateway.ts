@@ -188,6 +188,109 @@ export interface ParseReminderResult {
   reason?: string;
 }
 
+export interface ResearchToolCall {
+  id: string;
+  toolName: "web_search" | "fetch_web_page" | (string & {});
+  args: Record<string, unknown>;
+}
+
+export interface ResearchToolObservation {
+  stepIndex: number;
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  status: "ok" | "error";
+  outputSummary: string;
+  content: string;
+  errorMessage?: string;
+}
+
+export interface ResearchStepHistoryItem {
+  stepIndex: number;
+  assistantContent?: string;
+  toolCalls: ResearchToolCall[];
+  results: Array<{
+    toolCallId: string;
+    toolName: string;
+    status: "ok" | "error";
+    content: string;
+  }>;
+}
+
+export interface ResearchSourceRef {
+  title?: string;
+  url: string;
+}
+
+export interface ResearchDigestContext {
+  index: number;
+  captureId: string;
+  title?: string;
+  summary: string;
+  originalLinks: string[];
+  rawAnnotations: string[];
+  keyPoints: string[];
+}
+
+export type ResearchTerminationReason =
+  | "completed"
+  | "max_steps"
+  | "repeated_failure_breaker"
+  | "daily_token_budget_exceeded"
+  | "tool_unavailable"
+  | "error";
+
+export interface PlanResearchStepInput {
+  taskId: string;
+  query: string;
+  stepIndex: number;
+  maxSteps: number;
+  digestContext?: ResearchDigestContext;
+  profileContext?: string;
+  observations: ResearchToolObservation[];
+  history: ResearchStepHistoryItem[];
+}
+
+export interface PlanResearchStepResult {
+  action: "tool_calls" | "finish";
+  thought?: string;
+  toolCalls?: ResearchToolCall[];
+  summary?: string;
+  keyFindings?: string[];
+  gaps?: string[];
+  sources?: ResearchSourceRef[];
+  highSignal?: boolean;
+  requiresOwnerDecision?: boolean;
+  decisionPrompt?: string;
+}
+
+export interface SynthesizeResearchInput {
+  taskId: string;
+  query: string;
+  terminationReason: ResearchTerminationReason;
+  isPartial: boolean;
+  stepsExecuted: number;
+  maxSteps: number;
+  failureReason?: string;
+  digestContext?: ResearchDigestContext;
+  profileContext?: string;
+  observations: ResearchToolObservation[];
+  draftSummary?: string;
+  draftKeyFindings?: string[];
+  draftGaps?: string[];
+}
+
+export interface SynthesizeResearchResult {
+  title: string;
+  summary: string;
+  keyFindings: string[];
+  gaps: string[];
+  sources: ResearchSourceRef[];
+  highSignal?: boolean;
+  requiresOwnerDecision?: boolean;
+  decisionPrompt?: string;
+}
+
 export interface ModelGateway {
   classifyIntent(
     input: IntentClassificationInput
@@ -213,4 +316,10 @@ export interface ModelGateway {
   parseReminder?(
     input: ParseReminderInput
   ): Promise<ModelResponse<ParseReminderResult>>;
+  planResearchStep?(
+    input: PlanResearchStepInput
+  ): Promise<ModelResponse<PlanResearchStepResult>>;
+  synthesizeResearch?(
+    input: SynthesizeResearchInput
+  ): Promise<ModelResponse<SynthesizeResearchResult>>;
 }

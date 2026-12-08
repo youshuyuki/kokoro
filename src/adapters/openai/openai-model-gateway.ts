@@ -7,8 +7,14 @@ import type {
   IntentClassificationResult,
   ModelGateway,
   ModelResponse,
+  PlanResearchStepInput,
+  PlanResearchStepResult,
   ReplyDirectiveInput,
   ReplyDirectiveResult,
+  ResearchSourceRef,
+  ResearchToolCall,
+  SynthesizeResearchInput,
+  SynthesizeResearchResult,
   TokenUsage
 } from "../../ports/model-gateway.js";
 
@@ -32,16 +38,55 @@ export type OpenAIContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string; detail?: "low" | "high" | "auto" } };
 
-export interface OpenAIChatMessage {
-  role: "system" | "user" | "assistant";
-  content: string | OpenAIContentPart[];
+export interface OpenAIToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
 }
+
+export interface OpenAIToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export type OpenAIChatMessage =
+  | {
+      role: "system" | "user";
+      content: string | OpenAIContentPart[];
+    }
+  | {
+      role: "assistant";
+      content: string | OpenAIContentPart[] | null;
+      tool_calls?: OpenAIToolCall[];
+    }
+  | {
+      role: "tool";
+      tool_call_id: string;
+      content: string;
+    };
 
 interface RawChatCompletionResponse {
   model?: unknown;
   choices?: Array<{
+    finish_reason?: unknown;
     message?: {
+      role?: unknown;
       content?: unknown;
+      tool_calls?: Array<{
+        id?: unknown;
+        type?: unknown;
+        function?: {
+          name?: unknown;
+          arguments?: unknown;
+        };
+      }>;
     };
   }>;
   usage?: {
@@ -142,6 +187,87 @@ function toStringArray(value: unknown): string[] {
     .map((item) => (typeof item === "string" ? item.trim() : ""))
     .filter((item) => item.length > 0);
 }
+
+function toResearchSources(value: unknown): ResearchSourceRef[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const sources: ResearchSourceRef[] = [];
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.url !== "string") {
+      continue;
+    }
+    const url = item.url.trim();
+    if (!url) {
+      continue;
+    }
+    const title =
+      typeof item.title === "string" && item.title.trim().length > 0
+        ? item.title.trim()
+        : undefined;
+    sources.push(title ? { title, url } : { url });
+  }
+  return sources;
+}
+
+function parseToolArgumentsJson(rawArgs: unknown): Record<string, unknown> {
+  if (isRecord(rawArgs)) {
+    return rawArgs;
+  }
+  if (typeof rawArgs !== "string" || rawArgs.trim().length === 0) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(rawArgs) as unknown;
+    if (isRecord(parsed)) {
+      return parsed;
+    }
+    return { value: parsed };
+  } catch {
+    return { __rawArguments: rawArgs };
+  }
+}
+
+const RESEARCH_TOOLS: OpenAIToolDefinition[] = [
+  {
+    type: "function",
+    function: {
+      name: "web_search",
+      description:
+        "Search the public web for articles, documentation, release notes, or community reports.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "Concise search query string"
+          }
+        },
+        required: ["query"],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_web_page",
+      description:
+        "Fetch and read the text content of a specific web URL discovered during research.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: {
+            type: "string",
+            description: "HTTP or HTTPS URL to fetch"
+          }
+        },
+        required: ["url"],
+        additionalProperties: false
+      }
+    }
+  }
+];
 
 export class OpenAIModelGateway implements ModelGateway {
   private readonly config: OpenAIModelGatewayConfig;
@@ -471,6 +597,239 @@ export class OpenAIModelGateway implements ModelGateway {
             ? parsed.replyText.trim()
             : rawText.trim();
         return { replyText };
+      }
+    });
+  }
+
+  async planResearchStep(
+    input: PlanResearchStepInput
+  ): Promise<ModelResponse<PlanResearchStepResult>> {
+    const endpoint = this.config.main;
+    const url = resolveChatCompletionsUrl(endpoint.baseUrl);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${endpoint.apiKey}`,
+      ...endpoint.extraHeaders
+    };
+
+    const messages: OpenAIChatMessage[] = [
+      {
+        role: "system",
+        content: [
+          "You are Kokoro's background deep web research agent.",
+          "Use web_search and fetch_web_page tools iteratively to verify facts, check stability/issues, and collect concrete URLs.",
+          "Do not fabricate findings. When you have enough verified evidence, stop calling tools and provide a concise grounded summary."
+        ].join(" ")
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          taskId: input.taskId,
+          query: input.query,
+          stepIndex: input.stepIndex,
+          maxSteps: input.maxSteps,
+          remainingSteps: Math.max(0, input.maxSteps - input.stepIndex),
+          digestContext: input.digestContext,
+          profileContext: input.profileContext
+        })
+      }
+    ];
+
+    for (const item of input.history) {
+      messages.push({
+        role: "assistant",
+        content: item.assistantContent ?? null,
+        tool_calls: item.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: "function",
+          function: {
+            name: tc.toolName,
+            arguments: JSON.stringify(tc.args)
+          }
+        }))
+      });
+      for (const result of item.results) {
+        messages.push({
+          role: "tool",
+          tool_call_id: result.toolCallId,
+          content: result.content
+        });
+      }
+    }
+
+    const signal =
+      endpoint.timeoutMs !== undefined && endpoint.timeoutMs > 0
+        ? AbortSignal.timeout(endpoint.timeoutMs)
+        : undefined;
+
+    const response = await this.fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: endpoint.model,
+        messages,
+        tools: RESEARCH_TOOLS,
+        tool_choice: "auto"
+      }),
+      signal
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => "");
+      throw new Error(
+        `OpenAI API error (${response.status}) on main tier (${endpoint.model}): ${errorText.slice(0, 300)}`
+      );
+    }
+
+    const json = (await response.json()) as RawChatCompletionResponse;
+    const usage = extractTokenUsage(json, endpoint.model);
+    const choice = json.choices?.[0];
+    const message = choice?.message;
+    const rawContent = extractMessageText(message?.content).trim();
+    const rawToolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+
+    const toolCalls: ResearchToolCall[] = [];
+    for (let i = 0; i < rawToolCalls.length; i++) {
+      const tc = rawToolCalls[i];
+      const name = typeof tc.function?.name === "string" ? tc.function.name.trim() : "";
+      if (!name) {
+        continue;
+      }
+      const id =
+        typeof tc.id === "string" && tc.id.trim().length > 0
+          ? tc.id.trim()
+          : `call_${input.stepIndex}_${i}`;
+      toolCalls.push({
+        id,
+        toolName: name,
+        args: parseToolArgumentsJson(tc.function?.arguments)
+      });
+    }
+
+    if (toolCalls.length > 0) {
+      return {
+        data: {
+          action: "tool_calls",
+          ...(rawContent ? { thought: rawContent } : {}),
+          toolCalls
+        },
+        usage
+      };
+    }
+
+    let parsedFinish: Record<string, unknown> | undefined;
+    if (rawContent.startsWith("{") || rawContent.startsWith("```")) {
+      try {
+        parsedFinish = parseJsonObjectFromContent(rawContent);
+      } catch {
+        parsedFinish = undefined;
+      }
+    }
+
+    if (parsedFinish) {
+      const summary =
+        typeof parsedFinish.summary === "string" && parsedFinish.summary.trim().length > 0
+          ? parsedFinish.summary.trim()
+          : rawContent;
+      const keyFindings = toStringArray(parsedFinish.keyFindings);
+      const gaps = toStringArray(parsedFinish.gaps);
+      const sources = toResearchSources(parsedFinish.sources);
+      return {
+        data: {
+          action: "finish",
+          summary,
+          ...(keyFindings.length > 0 ? { keyFindings } : {}),
+          ...(gaps.length > 0 ? { gaps } : {}),
+          ...(sources.length > 0 ? { sources } : {}),
+          ...(typeof parsedFinish.highSignal === "boolean"
+            ? { highSignal: parsedFinish.highSignal }
+            : {}),
+          ...(typeof parsedFinish.requiresOwnerDecision === "boolean"
+            ? { requiresOwnerDecision: parsedFinish.requiresOwnerDecision }
+            : {})
+        },
+        usage
+      };
+    }
+
+    return {
+      data: {
+        action: "finish",
+        summary: rawContent
+      },
+      usage
+    };
+  }
+
+  async synthesizeResearch(
+    input: SynthesizeResearchInput
+  ): Promise<ModelResponse<SynthesizeResearchResult>> {
+    const messages: OpenAIChatMessage[] = [
+      {
+        role: "system",
+        content: [
+          "You are Kokoro's deep research synthesizer.",
+          "Consolidate all collected observations into a clear, truthful report.",
+          "If isPartial is true, explicitly preserve partial conclusions in keyFindings and list unverified aspects in gaps (未尽之处).",
+          'Respond strictly as a JSON object: {"title":"...","summary":"...","keyFindings":["..."],"gaps":["..."],"sources":[{"title":"...","url":"..."}],"highSignal":false,"requiresOwnerDecision":false,"decisionPrompt":"optional string"}.'
+        ].join(" ")
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          taskId: input.taskId,
+          query: input.query,
+          terminationReason: input.terminationReason,
+          isPartial: input.isPartial,
+          stepsExecuted: input.stepsExecuted,
+          maxSteps: input.maxSteps,
+          failureReason: input.failureReason,
+          digestContext: input.digestContext,
+          profileContext: input.profileContext,
+          draftSummary: input.draftSummary,
+          draftKeyFindings: input.draftKeyFindings,
+          draftGaps: input.draftGaps,
+          observations: input.observations
+        })
+      }
+    ];
+
+    return this.completeJson<SynthesizeResearchResult>("main", messages, {
+      allowRawTextFallback: true,
+      parse: (parsed, rawText) => {
+        const title =
+          typeof parsed.title === "string" && parsed.title.trim().length > 0
+            ? parsed.title.trim()
+            : `调研报告：${input.query.slice(0, 40)}`;
+        const summary =
+          typeof parsed.summary === "string" && parsed.summary.trim().length > 0
+            ? parsed.summary.trim()
+            : input.draftSummary ?? (rawText.trim() || "调研已完成。");
+        const keyFindings = toStringArray(parsed.keyFindings);
+        const gaps = toStringArray(parsed.gaps);
+        const sources = toResearchSources(parsed.sources);
+        const highSignal =
+          typeof parsed.highSignal === "boolean" ? parsed.highSignal : false;
+        const requiresOwnerDecision =
+          typeof parsed.requiresOwnerDecision === "boolean"
+            ? parsed.requiresOwnerDecision
+            : false;
+        const decisionPrompt =
+          typeof parsed.decisionPrompt === "string" &&
+          parsed.decisionPrompt.trim().length > 0
+            ? parsed.decisionPrompt.trim()
+            : undefined;
+
+        return {
+          title,
+          summary,
+          keyFindings,
+          gaps,
+          sources,
+          highSignal,
+          requiresOwnerDecision,
+          ...(decisionPrompt ? { decisionPrompt } : {})
+        };
       }
     });
   }

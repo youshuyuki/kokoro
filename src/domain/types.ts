@@ -258,6 +258,38 @@ export interface OwnerProfile {
   changeLog: ProfileChangeLogEntry[];
 }
 
+export type TaskStepOutcomeStatus = "ok" | "error" | "skipped" | "aborted";
+
+export interface TaskStepRecord {
+  id: number;
+  taskId: string;
+  stepIndex: number;
+  action: string;
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  outcomeStatus: TaskStepOutcomeStatus;
+  outputSummary: string;
+  tokenUsageTotal: number;
+  createdAtMs: number;
+}
+
+export interface TokenSpendTotals {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  callCount: number;
+}
+
+export interface DailyTokenSpendSummary {
+  dayKey: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  callCount: number;
+  byOperation: Record<string, TokenSpendTotals>;
+  byTier: Record<string, TokenSpendTotals>;
+}
+
 export interface KokoroRuntimeOptions {
   ownerIds: string[];
   dataDir?: string;
@@ -266,6 +298,10 @@ export interface KokoroRuntimeOptions {
   debounceMs?: number;
   directiveConfidenceThreshold?: number;
   timezoneOffsetMinutes?: number;
+  researchMaxSteps?: number;
+  researchRepeatFailureLimit?: number;
+  dailyTokenBudget?: number;
+  softIntentDecayMs?: number;
 }
 
 export interface KokoroRuntime {
@@ -279,4 +315,6 @@ export interface KokoroRuntime {
     status?: TaskStatus;
     limit?: number;
   }): TaskRecord[];
+  listTaskSteps(taskId: string): TaskStepRecord[];
+  getDailyTokenSpend(dayKey?: string): DailyTokenSpendSummary;
 }

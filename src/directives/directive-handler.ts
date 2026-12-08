@@ -8,6 +8,8 @@ import type { ChannelPort } from "../ports/channel.js";
 import type { Clock } from "../ports/clock.js";
 import type { ArchiveMatchSummary, ModelGateway } from "../ports/model-gateway.js";
 import type { CaptureDigestor } from "../pipeline/capture-digestor.js";
+import type { ResearchRunner } from "../tasks/research-runner.js";
+import { parseResearchDirective } from "../tasks/research-runner.js";
 import type { WorkspaceDatabase } from "../workspace/database.js";
 import type { KnowledgeIndex, KnowledgeSearchResult } from "../workspace/knowledge-index.js";
 import type { MarkdownArchive } from "../workspace/markdown-archive.js";
@@ -19,6 +21,8 @@ const DIGEST_FOLLOWUP_CUE_REGEX =
   /(?:展开|详细|讲讲|说说|说明|看下|看一下|看看|画面|视觉|关键帧|抽帧|核实|查一下|查下|验证|深挖|调研|全文|原文|字幕|原话|原链|链接|重看|重新|补看|重检|总结|分析|解释|说了啥|讲了啥|说了什么|讲了什么|怎么|什么|为什么|为啥|靠谱|detail|expand|vision|visual|keyframe|inspect|recheck|check)/i;
 const VISUAL_REINSPECT_REGEX =
   /(?:(?:重新|再|按|看下?|检查|核实|分析|补看|重看|重检|用).{0,6}(?:画面|视觉|关键帧|抽帧)|(?:画面|视觉|关键帧|抽帧).{0,6}(?:看|重看|重新|核实|检查|分析|补看|再看)|(?:vision|keyframe|keyframes|visual).{0,10}(?:check|inspect|recheck|re-?inspect|analyze)|(?:re-?inspect|recheck|check).{0,10}(?:vision|visual|frame|frames))/i;
+const RESEARCH_FOLLOWUP_REGEX =
+  /(?:核实|验证|调研|深挖|查证|联网|上网|research)/i;
 const NATURAL_HISTORY_RECALL_REGEX =
   /(?:(?:我|之前|以前|上周|这周|本周|昨天|前天|前几天|最近|那天).{0,8}(?:转|转发|发|收藏|存|记|保存|看过?).{0,32}(?:说了啥|讲了啥|说了什么|讲了什么|说的啥|讲的啥|写了啥|写了什么|提到啥|提到什么|是什么|是啥|在哪|在哪里|吗|呢|[？?])|(?:查一下|查下|搜一下|搜下|找一下|找下|检索|回忆一下|回忆下).{0,16}(?:知识库|归档|历史|以前|之前|收藏|笔记|视频|文章|关于)|^(?:知识库|归档|历史记录|历史收藏).{0,6}(?:里|中)?(?:关于|有关|有没有|有啥))/;
 const EXPLICIT_PREFIX_HISTORY_CUE_REGEX =
@@ -85,7 +89,7 @@ export function extractArchiveQueryText(rawText: string): string {
 
 export interface ParsedDigestItemDirective {
   index: number;
-  mode: "followup" | "visual_reinspect";
+  mode: "followup" | "visual_reinspect" | "research";
   instruction: string;
 }
 
@@ -127,7 +131,9 @@ export function parseDigestItemDirective(
     .trim();
   const mode = VISUAL_REINSPECT_REGEX.test(textWithoutIndex)
     ? "visual_reinspect"
-    : "followup";
+    : RESEARCH_FOLLOWUP_REGEX.test(textWithoutIndex)
+      ? "research"
+      : "followup";
 
   return {
     index,
@@ -267,6 +273,7 @@ export class DirectiveHandler {
   private readonly profileStore: ProfileStore;
   private readonly knowledgeIndex: KnowledgeIndex;
   private readonly captureDigestor: CaptureDigestor;
+  private readonly researchRunner?: ResearchRunner;
   private readonly channel: ChannelPort;
   private readonly modelGateway: ModelGateway;
   private readonly clock: Clock;
@@ -278,6 +285,7 @@ export class DirectiveHandler {
     profileStore: ProfileStore;
     knowledgeIndex: KnowledgeIndex;
     captureDigestor: CaptureDigestor;
+    researchRunner?: ResearchRunner;
     channel: ChannelPort;
     modelGateway: ModelGateway;
     clock: Clock;
@@ -288,6 +296,7 @@ export class DirectiveHandler {
     this.profileStore = deps.profileStore;
     this.knowledgeIndex = deps.knowledgeIndex;
     this.captureDigestor = deps.captureDigestor;
+    this.researchRunner = deps.researchRunner;
     this.channel = deps.channel;
     this.modelGateway = deps.modelGateway;
     this.clock = deps.clock;
@@ -323,7 +332,18 @@ export class DirectiveHandler {
       return;
     }
 
-    // 3. Freeform Knowledge Archive Q&A / general Directive
+    // 3. Freeform deep web research directive
+    const researchDirective = parseResearchDirective(directiveText);
+    if (researchDirective && this.researchRunner) {
+      await this.researchRunner.startResearch({
+        sourceMessage,
+        target,
+        query: researchDirective.query
+      });
+      return;
+    }
+
+    // 4. Freeform Knowledge Archive Q&A / general Directive
     const profileContext = formatProfileContext(this.profileStore.load());
     const searchQuery = extractArchiveQueryText(directiveText);
     const matches = this.knowledgeIndex.search(searchQuery, {
@@ -413,6 +433,17 @@ export class DirectiveHandler {
     }
 
     const capture = this.db.getCaptureById(entry.captureId);
+
+    if (parsed.mode === "research" && this.researchRunner) {
+      await this.researchRunner.startResearch({
+        sourceMessage,
+        target,
+        query: parsed.instruction,
+        digestEntry: entry,
+        capture
+      });
+      return;
+    }
 
     if (parsed.mode === "visual_reinspect") {
       if (!capture) {
