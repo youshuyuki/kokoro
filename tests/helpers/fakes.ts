@@ -6,6 +6,7 @@ import type {
 import type {
   ChannelLifecycleHooks,
   ChannelPort,
+  FetchForwardMessagesOptions,
   InboundMessageHandler
 } from "../../src/ports/channel.js";
 import type { Clock } from "../../src/ports/clock.js";
@@ -98,7 +99,7 @@ export class VirtualClock implements Clock {
   }
 }
 
-export async function flushMicrotasks(rounds = 8): Promise<void> {
+export async function flushMicrotasks(rounds = 32): Promise<void> {
   for (let i = 0; i < rounds; i++) {
     await Promise.resolve();
   }
@@ -120,10 +121,13 @@ export class FakeChannelPort implements ChannelPort {
   private nextMsgSeq = 1;
   private readonly clock: VirtualClock;
   private readonly privateHistory = new Map<string, ChannelInboundMessage[]>();
+  private readonly forwardMessages = new Map<string, ChannelInboundMessage[]>();
+  private readonly forwardErrors = new Map<string, Error>();
 
   readonly sentTexts: SentTextRecord[] = [];
   readonly sentForwardDigests: SentForwardDigestRecord[] = [];
   readonly fetchHistoryCalls: Array<{ conversationId: string; count?: number }> = [];
+  readonly fetchForwardCalls: Array<{ forwardId: string; maxDepth?: number }> = [];
   forwardDigestError: Error | undefined;
   started = false;
   stopped = false;
@@ -178,6 +182,44 @@ export class FakeChannelPort implements ChannelPort {
     this.fetchHistoryCalls.push({ conversationId, count: options?.count });
     const key = conversationId.replace(/^private:/, "");
     return [...(this.privateHistory.get(key) ?? [])];
+  }
+
+  setForwardMessages(
+    forwardId: string,
+    messages: Array<
+      Partial<ChannelInboundMessage> & {
+        text: string;
+        senderNickname?: string;
+      }
+    >
+  ): void {
+    const built = messages.map((partial) => {
+      const msg = this.buildInboundMessage(partial, partial.senderId ?? "member-1");
+      if (partial.senderNickname) {
+        msg.rawMetadata = {
+          ...(msg.rawMetadata ?? {}),
+          senderNickname: partial.senderNickname
+        };
+      }
+      return msg;
+    });
+    this.forwardMessages.set(forwardId, built);
+  }
+
+  setForwardError(forwardId: string, error: Error): void {
+    this.forwardErrors.set(forwardId, error);
+  }
+
+  async fetchForwardMessages(
+    forwardId: string,
+    options?: FetchForwardMessagesOptions
+  ): Promise<ChannelInboundMessage[]> {
+    this.fetchForwardCalls.push({ forwardId, maxDepth: options?.maxDepth });
+    const err = this.forwardErrors.get(forwardId);
+    if (err) {
+      throw err;
+    }
+    return [...(this.forwardMessages.get(forwardId) ?? [])];
   }
 
   async simulateReconnect(): Promise<void> {
@@ -249,7 +291,7 @@ export class FakeModelGateway implements ModelGateway {
       const data = await handler(input);
       return {
         data,
-        usage: { inputTokens: 40, outputTokens: 20, totalTokens: 60, model: "fake-vision" }
+        usage: { inputTokens: 120, outputTokens: 45, totalTokens: 165, model: "fake-vision" }
       };
     };
   }

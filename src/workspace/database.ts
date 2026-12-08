@@ -40,6 +40,9 @@ export interface CreateCaptureParams {
 export interface CompleteCaptureParams {
   captureId: string;
   extractionQuality: ExtractionQuality;
+  extractionMethod?: string;
+  extractedContent?: string;
+  extractionError?: string;
   title: string;
   summary: string;
   keyPoints: string[];
@@ -174,6 +177,9 @@ interface CaptureRow {
   owner_id: string;
   digestion_status: CaptureDigestionStatus;
   extraction_quality: ExtractionQuality;
+  extraction_method: string | null;
+  extracted_content: string | null;
+  extraction_error: string | null;
   title: string | null;
   summary: string | null;
   key_points_json: string;
@@ -251,6 +257,9 @@ export class WorkspaceDatabase {
         owner_id TEXT NOT NULL,
         digestion_status TEXT NOT NULL,
         extraction_quality TEXT NOT NULL,
+        extraction_method TEXT,
+        extracted_content TEXT,
+        extraction_error TEXT,
         title TEXT,
         summary TEXT,
         key_points_json TEXT NOT NULL,
@@ -394,6 +403,21 @@ export class WorkspaceDatabase {
         "ALTER TABLE captures ADD COLUMN related_captures_json TEXT NOT NULL DEFAULT '[]';"
       );
     }
+    if (!columnNames.has("extraction_method")) {
+      this.db.exec(
+        "ALTER TABLE captures ADD COLUMN extraction_method TEXT;"
+      );
+    }
+    if (!columnNames.has("extracted_content")) {
+      this.db.exec(
+        "ALTER TABLE captures ADD COLUMN extracted_content TEXT;"
+      );
+    }
+    if (!columnNames.has("extraction_error")) {
+      this.db.exec(
+        "ALTER TABLE captures ADD COLUMN extraction_error TEXT;"
+      );
+    }
     if (!columnNames.has("extract_metadata_json")) {
       this.db.exec(
         "ALTER TABLE captures ADD COLUMN extract_metadata_json TEXT NOT NULL DEFAULT '{}';"
@@ -411,8 +435,9 @@ export class WorkspaceDatabase {
     const existingSql = row?.sql?.toLowerCase() ?? "";
     const hasTrigram = existingSql.includes("trigram");
     const hasKeyPoints = existingSql.includes("key_points");
+    const hasExtractedContent = existingSql.includes("extracted_content");
 
-    if (hasTrigram && hasKeyPoints) {
+    if (hasTrigram && hasKeyPoints && hasExtractedContent) {
       return;
     }
 
@@ -426,6 +451,7 @@ export class WorkspaceDatabase {
           title,
           summary,
           key_points,
+          extracted_content,
           raw_annotations,
           raw_text,
           tags,
@@ -435,13 +461,14 @@ export class WorkspaceDatabase {
 
       const existingCaptures = this.db
         .prepare(
-          `SELECT id, title, summary, key_points_json, raw_annotations_json, raw_text, tags_json FROM captures`
+          `SELECT id, title, summary, key_points_json, extracted_content, raw_annotations_json, raw_text, tags_json FROM captures`
         )
         .all() as Array<{
         id: string;
         title: string | null;
         summary: string | null;
         key_points_json: string;
+        extracted_content: string | null;
         raw_annotations_json: string;
         raw_text: string;
         tags_json: string;
@@ -458,6 +485,7 @@ export class WorkspaceDatabase {
           item.title ?? "",
           item.summary ?? "",
           keyPoints,
+          item.extracted_content ?? "",
           rawAnnotations,
           item.raw_text,
           tags
@@ -625,6 +653,7 @@ export class WorkspaceDatabase {
         "",
         "",
         "",
+        "",
         params.rawAnnotations.join("\n"),
         params.rawText,
         ""
@@ -669,6 +698,7 @@ export class WorkspaceDatabase {
         updated.title ?? "",
         updated.summary ?? "",
         updated.keyPoints.join("\n"),
+        updated.extractedContent ?? "",
         updated.rawAnnotations.join("\n"),
         updated.rawText,
         updated.tags.join(" ")
@@ -689,6 +719,9 @@ export class WorkspaceDatabase {
           UPDATE captures
           SET digestion_status = 'completed',
               extraction_quality = ?,
+              extraction_method = ?,
+              extracted_content = ?,
+              extraction_error = ?,
               title = ?,
               summary = ?,
               key_points_json = ?,
@@ -704,6 +737,9 @@ export class WorkspaceDatabase {
         `)
         .run(
           params.extractionQuality,
+          params.extractionMethod ?? null,
+          params.extractedContent ?? null,
+          params.extractionError ?? null,
           params.title,
           params.summary,
           JSON.stringify(params.keyPoints),
@@ -724,6 +760,7 @@ export class WorkspaceDatabase {
         updated.title ?? "",
         updated.summary ?? "",
         updated.keyPoints.join("\n"),
+        updated.extractedContent ?? "",
         updated.rawAnnotations.join("\n"),
         updated.rawText,
         updated.tags.join(" ")
@@ -779,6 +816,7 @@ export class WorkspaceDatabase {
         updated.title ?? "",
         updated.summary ?? "",
         updated.keyPoints.join("\n"),
+        updated.extractedContent ?? "",
         updated.rawAnnotations.join("\n"),
         updated.rawText,
         updated.tags.join(" ")
@@ -792,6 +830,7 @@ export class WorkspaceDatabase {
     title: string,
     summary: string,
     keyPoints: string,
+    extractedContent: string,
     rawAnnotations: string,
     rawText: string,
     tags: string
@@ -799,9 +838,18 @@ export class WorkspaceDatabase {
     this.db.prepare("DELETE FROM captures_fts WHERE capture_id = ?").run(captureId);
     this.db
       .prepare(
-        "INSERT INTO captures_fts (capture_id, title, summary, key_points, raw_annotations, raw_text, tags) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO captures_fts (capture_id, title, summary, key_points, extracted_content, raw_annotations, raw_text, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
       )
-      .run(captureId, title, summary, keyPoints, rawAnnotations, rawText, tags);
+      .run(
+        captureId,
+        title,
+        summary,
+        keyPoints,
+        extractedContent,
+        rawAnnotations,
+        rawText,
+        tags
+      );
   }
 
   getCaptureById(captureId: string): CaptureRecord | undefined {
@@ -1057,6 +1105,9 @@ export class WorkspaceDatabase {
       ownerId: row.owner_id,
       digestionStatus: row.digestion_status,
       extractionQuality: row.extraction_quality,
+      extractionMethod: row.extraction_method ?? undefined,
+      extractedContent: row.extracted_content ?? undefined,
+      extractionError: row.extraction_error ?? undefined,
       title: row.title ?? undefined,
       summary: row.summary ?? undefined,
       keyPoints: JSON.parse(row.key_points_json) as string[],
@@ -1186,13 +1237,14 @@ export class WorkspaceDatabase {
         COALESCE(title, '') LIKE ? ESCAPE '\\' OR
         COALESCE(summary, '') LIKE ? ESCAPE '\\' OR
         key_points_json LIKE ? ESCAPE '\\' OR
+        COALESCE(extracted_content, '') LIKE ? ESCAPE '\\' OR
         raw_annotations_json LIKE ? ESCAPE '\\' OR
         raw_text LIKE ? ESCAPE '\\' OR
         tags_json LIKE ? ESCAPE '\\'
       )`;
       conditions.push(expr);
       hitExprs.push(`CASE WHEN ${expr} THEN 1 ELSE 0 END`);
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 7; i++) {
         params.push(pattern);
       }
     }

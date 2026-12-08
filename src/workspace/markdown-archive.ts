@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CaptureRecord } from "../domain/types.js";
+import { extractShareCardsFromSourceItems } from "../extractors/registry.js";
 
 function formatYearMonthUtc(timestampMs: number): string {
   const date = new Date(timestampMs);
@@ -55,6 +56,10 @@ export class MarkdownArchive {
       `updated_at: ${new Date(capture.updatedAtMs).toISOString()}`,
       `digestion_status: ${capture.digestionStatus}`,
       `extraction_quality: ${capture.extractionQuality}`,
+      `extraction_method: ${capture.extractionMethod ?? "null"}`,
+      ...(capture.extractionError
+        ? [`extraction_error: ${JSON.stringify(capture.extractionError)}`]
+        : []),
       `digest_seq: ${capture.digestSeq ?? "null"}`,
       `links: ${JSON.stringify(capture.originalLinks.map((l) => l.url))}`,
       `tags: ${JSON.stringify(capture.tags)}`,
@@ -70,12 +75,28 @@ export class MarkdownArchive {
 
     lines.push("## 核心摘要", "", capture.summary ?? "（后台消化中）", "");
 
+    if (capture.extractionQuality === "limited" || capture.extractionError) {
+      const reason = capture.extractionError
+        ? `：${capture.extractionError}`
+        : "";
+      lines.push(
+        "## 提取状态",
+        "",
+        `提取受限${reason}（已保留原始链接、分享卡片元数据与 Owner 批注）`,
+        ""
+      );
+    }
+
     if (capture.keyPoints.length > 0) {
       lines.push("## 核心要点", "");
       for (const point of capture.keyPoints) {
         lines.push(`- ${point}`);
       }
       lines.push("");
+    }
+
+    if (capture.extractedContent && capture.extractedContent.trim().length > 0) {
+      lines.push("## 提取内容", "", capture.extractedContent.trim(), "");
     }
 
     if (capture.relatedCaptures.length > 0) {
@@ -116,7 +137,7 @@ export class MarkdownArchive {
       capture.extractMetadata?.subtitles ??
       capture.extractMetadata?.asrTranscript ??
       capture.extractMetadata?.forwardTranscript;
-    if (transcriptText) {
+    if (transcriptText && transcriptText !== capture.extractedContent?.trim()) {
       lines.push("## 字幕与转写原文", "", transcriptText, "");
     }
 
@@ -129,12 +150,34 @@ export class MarkdownArchive {
       }
     }
 
-    if (capture.originalLinks.length > 0) {
+    const shareCards = extractShareCardsFromSourceItems(capture.sourceItems);
+    if (capture.originalLinks.length > 0 || shareCards.length > 0) {
+      const shareByUrl = new Map(shareCards.map((card) => [card.url, card]));
       lines.push("## 原始链接", "");
       for (const link of capture.originalLinks) {
+        const card = shareByUrl.get(link.url);
+        const resolvedTitle = link.title ?? card?.title;
         lines.push(
-          link.title ? `- [${link.title}](${link.url})` : `- ${link.url}`
+          resolvedTitle ? `- [${resolvedTitle}](${link.url})` : `- ${link.url}`
         );
+        if (card?.summary) {
+          lines.push(`  - 卡片摘要：${card.summary}`);
+        }
+        if (card?.imageUrl) {
+          lines.push(`  - 卡片封面：${card.imageUrl}`);
+        }
+      }
+      lines.push("");
+    }
+
+    const imageAttachments = capture.sourceItems.flatMap((item) =>
+      (item.attachments ?? []).filter((att) => att.kind === "image")
+    );
+    if (imageAttachments.length > 0) {
+      lines.push("## 原始图片", "");
+      for (const img of imageAttachments) {
+        const label = img.title ?? (typeof img.metadata?.file === "string" ? img.metadata.file : "图片");
+        lines.push(img.url ? `- [${label}](${img.url})` : `- ${label}`);
       }
       lines.push("");
     }
