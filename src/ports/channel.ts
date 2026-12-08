@@ -1,0 +1,19 @@
+import type {
+  ChannelInboundMessage,
+  ChannelTarget,
+  DigestForwardPayload
+} from "../domain/types.js";
+
+export type InboundMessageHandler = (message: ChannelInboundMessage) => Promise<void> | void;
+
+export interface ChannelPort {
+  start(onInbound: InboundMessageHandler): Promise<void>;
+  stop(): Promise<void>;
+  sendText(target: ChannelTarget, text: string): Promise<void>;
+  sendForwardDigest(target: ChannelTarget, payload: DigestForwardPayload): Promise<void>;
+  fetchPrivateHistory?(
+    conversationId: string,
+    options?: { count?: number }
+  ): Promise<ChannelInboundMessage[]>;
+  fetchForwardMessages?(forwardId: string): Promise<ChannelInboundMessage[]>;
+}

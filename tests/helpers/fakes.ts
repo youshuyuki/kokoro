@@ -1,0 +1,275 @@
+import type {
+  ChannelInboundMessage,
+  ChannelTarget,
+  DigestForwardPayload
+} from "../../src/domain/types.js";
+import type {
+  ChannelPort,
+  InboundMessageHandler
+} from "../../src/ports/channel.js";
+import type { Clock } from "../../src/ports/clock.js";
+import type {
+  ExternalToolsPort,
+  WebPageContent
+} from "../../src/ports/external-tools.js";
+import type {
+  DigestCaptureInput,
+  DigestCaptureResult,
+  IntentClassificationInput,
+  IntentClassificationResult,
+  ModelGateway,
+  ModelResponse,
+  ReplyDirectiveInput,
+  ReplyDirectiveResult
+} from "../../src/ports/model-gateway.js";
+
+interface ScheduledTimer {
+  id: number;
+  runAtMs: number;
+  fn: () => void;
+}
+
+export class VirtualClock implements Clock {
+  private currentMs: number;
+  private nextTimerId = 1;
+  private timers = new Map<number, ScheduledTimer>();
+
+  constructor(initialMs = Date.UTC(2026, 11, 8, 9, 0, 0)) {
+    this.currentMs = initialMs;
+  }
+
+  now(): Date {
+    return new Date(this.currentMs);
+  }
+
+  nowMs(): number {
+    return this.currentMs;
+  }
+
+  setNow(value: Date | number): void {
+    this.currentMs = typeof value === "number" ? value : value.getTime();
+  }
+
+  setTimeout(fn: () => void, ms: number): number {
+    const id = this.nextTimerId++;
+    const delay = Math.max(0, ms);
+    this.timers.set(id, {
+      id,
+      runAtMs: this.currentMs + delay,
+      fn
+    });
+    return id;
+  }
+
+  clearTimeout(id: unknown): void {
+    if (typeof id === "number") {
+      this.timers.delete(id);
+    }
+  }
+
+  advanceBy(ms: number): void {
+    const targetMs = this.currentMs + Math.max(0, ms);
+    while (true) {
+      let earliest: ScheduledTimer | undefined;
+      for (const timer of this.timers.values()) {
+        if (timer.runAtMs <= targetMs) {
+          if (!earliest || timer.runAtMs < earliest.runAtMs || (timer.runAtMs === earliest.runAtMs && timer.id < earliest.id)) {
+            earliest = timer;
+          }
+        }
+      }
+      if (!earliest) {
+        break;
+      }
+      this.timers.delete(earliest.id);
+      this.currentMs = earliest.runAtMs;
+      earliest.fn();
+    }
+    this.currentMs = targetMs;
+  }
+
+  async advanceByAsync(ms: number): Promise<void> {
+    this.advanceBy(ms);
+    await flushMicrotasks();
+  }
+}
+
+export async function flushMicrotasks(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i++) {
+    await Promise.resolve();
+  }
+}
+
+export interface SentTextRecord {
+  target: ChannelTarget;
+  text: string;
+}
+
+export interface SentForwardDigestRecord {
+  target: ChannelTarget;
+  payload: DigestForwardPayload;
+}
+
+export class FakeChannelPort implements ChannelPort {
+  private inboundHandler: InboundMessageHandler | undefined;
+  private nextMsgSeq = 1;
+  private readonly clock: VirtualClock;
+
+  readonly sentTexts: SentTextRecord[] = [];
+  readonly sentForwardDigests: SentForwardDigestRecord[] = [];
+  forwardDigestError: Error | undefined;
+  started = false;
+  stopped = false;
+
+  constructor(clock: VirtualClock) {
+    this.clock = clock;
+  }
+
+  async start(onInbound: InboundMessageHandler): Promise<void> {
+    this.inboundHandler = onInbound;
+    this.started = true;
+    this.stopped = false;
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.inboundHandler = undefined;
+  }
+
+  async sendText(target: ChannelTarget, text: string): Promise<void> {
+    this.sentTexts.push({ target, text });
+  }
+
+  async sendForwardDigest(
+    target: ChannelTarget,
+    payload: DigestForwardPayload
+  ): Promise<void> {
+    if (this.forwardDigestError) {
+      throw this.forwardDigestError;
+    }
+    this.sentForwardDigests.push({ target, payload });
+  }
+
+  async emitInbound(
+    partial: Partial<ChannelInboundMessage> & Pick<ChannelInboundMessage, "text">
+  ): Promise<ChannelInboundMessage> {
+    if (!this.inboundHandler) {
+      throw new Error("FakeChannelPort is not started");
+    }
+    const seq = this.nextMsgSeq++;
+    const senderId = partial.senderId ?? "owner-1";
+    const conversationType = partial.conversationType ?? "private";
+    const message: ChannelInboundMessage = {
+      messageId: partial.messageId ?? `msg-${seq}`,
+      channelId: partial.channelId ?? "qq-personal",
+      senderId,
+      conversationType,
+      conversationId:
+        partial.conversationId ??
+        (conversationType === "private" ? `private:${senderId}` : "group:1001"),
+      timestampMs: partial.timestampMs ?? this.clock.nowMs(),
+      segments: partial.segments ?? [{ type: "text", text: partial.text }],
+      text: partial.text,
+      replyToMessageId: partial.replyToMessageId,
+      attachments: partial.attachments,
+      rawMetadata: partial.rawMetadata
+    };
+    await this.inboundHandler(message);
+    return message;
+  }
+}
+
+export class FakeModelGateway implements ModelGateway {
+  readonly classifyCalls: IntentClassificationInput[] = [];
+  readonly digestCalls: DigestCaptureInput[] = [];
+  readonly replyCalls: ReplyDirectiveInput[] = [];
+
+  onClassifyIntent?: (
+    input: IntentClassificationInput
+  ) => Promise<IntentClassificationResult> | IntentClassificationResult;
+  onDigestCapture?: (
+    input: DigestCaptureInput
+  ) => Promise<DigestCaptureResult> | DigestCaptureResult;
+  onReplyDirective?: (
+    input: ReplyDirectiveInput
+  ) => Promise<ReplyDirectiveResult> | ReplyDirectiveResult;
+
+  async classifyIntent(
+    input: IntentClassificationInput
+  ): Promise<ModelResponse<IntentClassificationResult>> {
+    this.classifyCalls.push(input);
+    const data = this.onClassifyIntent
+      ? await this.onClassifyIntent(input)
+      : {
+          intent: "capture" as const,
+          confidence: 0.9,
+          reason: "default quiet capture"
+        };
+    return {
+      data,
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, model: "fake-fast" }
+    };
+  }
+
+  async digestCapture(
+    input: DigestCaptureInput
+  ): Promise<ModelResponse<DigestCaptureResult>> {
+    this.digestCalls.push(input);
+    const data = this.onDigestCapture
+      ? await this.onDigestCapture(input)
+      : {
+          title: input.links[0]?.title ?? (input.annotations[0]?.slice(0, 32) || "Untitled Capture"),
+          summary: `核心摘要：${input.rawText.slice(0, 80)}`,
+          keyPoints: input.annotations.length > 0 ? [...input.annotations] : [input.rawText],
+          tags: ["capture"]
+        };
+    return {
+      data,
+      usage: { inputTokens: 50, outputTokens: 30, totalTokens: 80, model: "fake-main" }
+    };
+  }
+
+  async replyDirective(
+    input: ReplyDirectiveInput
+  ): Promise<ModelResponse<ReplyDirectiveResult>> {
+    this.replyCalls.push(input);
+    const data = this.onReplyDirective
+      ? await this.onReplyDirective(input)
+      : {
+          replyText: `已收到指令：${input.text}`
+        };
+    return {
+      data,
+      usage: { inputTokens: 30, outputTokens: 20, totalTokens: 50, model: "fake-main" }
+    };
+  }
+}
+
+export class FakeExternalToolsPort implements ExternalToolsPort {
+  readonly fetchedUrls: string[] = [];
+  onFetchWebPage?: (url: string) => Promise<WebPageContent | undefined>;
+
+  async fetchWebPage(url: string): Promise<WebPageContent | undefined> {
+    this.fetchedUrls.push(url);
+    if (this.onFetchWebPage) {
+      return this.onFetchWebPage(url);
+    }
+    return undefined;
+  }
+}
+
+export interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+}
+
+export function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
