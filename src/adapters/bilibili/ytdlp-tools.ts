@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import {
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -39,6 +40,7 @@ export interface YtdlpToolsOptions {
   ytdlpPath?: string;
   ffmpegPath?: string;
   cookiesFile?: string;
+  tempDir?: string;
   timeoutMs?: number;
   maxComments?: number;
   maxKeyframes?: number;
@@ -128,6 +130,7 @@ export class YtdlpBilibiliTools implements ExternalToolsPort {
   private readonly ytdlpPath: string;
   private readonly ffmpegPath: string;
   private readonly cookiesFile?: string;
+  private readonly tempDir?: string;
   private readonly timeoutMs: number;
   private readonly maxComments: number;
   private readonly maxKeyframes: number;
@@ -138,11 +141,24 @@ export class YtdlpBilibiliTools implements ExternalToolsPort {
     this.ytdlpPath = options?.ytdlpPath?.trim() || "yt-dlp";
     this.ffmpegPath = options?.ffmpegPath?.trim() || "ffmpeg";
     this.cookiesFile = options?.cookiesFile?.trim() || undefined;
+    this.tempDir = options?.tempDir?.trim() || undefined;
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_YTDLP_TIMEOUT_MS;
     this.maxComments = options?.maxComments ?? DEFAULT_MAX_COMMENTS;
     this.maxKeyframes = options?.maxKeyframes ?? DEFAULT_MAX_KEYFRAMES;
     this.fetchImpl = options?.fetch ?? globalThis.fetch;
     this.execCommand = options?.execCommand ?? defaultExecCommand;
+  }
+
+  private createJobTempDir(prefix: string): string {
+    const baseDir = this.tempDir ?? tmpdir();
+    if (this.tempDir) {
+      mkdirSync(baseDir, { recursive: true });
+    }
+    return mkdtempSync(path.join(baseDir, prefix));
+  }
+
+  private buildCacheArgs(): string[] {
+    return this.tempDir ? ["--no-cache-dir"] : [];
   }
 
   async probeBilibiliVideo(url: string): Promise<BilibiliVideoProbeResult> {
@@ -157,6 +173,7 @@ export class YtdlpBilibiliTools implements ExternalToolsPort {
       "--write-comments",
       "--extractor-args",
       "bilibili:prefer_multi_flv",
+      ...this.buildCacheArgs(),
       ...buildCookiesArgs(this.cookiesFile),
       url
     ];
@@ -284,7 +301,7 @@ export class YtdlpBilibiliTools implements ExternalToolsPort {
   }
 
   async extractBilibiliAudio(url: string): Promise<BilibiliAudioResult> {
-    const tempDir = mkdtempSync(path.join(tmpdir(), "kokoro-bili-audio-"));
+    const tempDir = this.createJobTempDir("kokoro-bili-audio-");
     const outputTemplate = path.join(tempDir, "%(id)s.%(ext)s");
     const args = [
       "-f",
@@ -295,6 +312,7 @@ export class YtdlpBilibiliTools implements ExternalToolsPort {
       "--audio-quality",
       "0",
       "--no-playlist",
+      ...this.buildCacheArgs(),
       ...buildFfmpegLocationArgs(this.ffmpegPath),
       ...buildCookiesArgs(this.cookiesFile),
       "-o",
@@ -345,7 +363,7 @@ export class YtdlpBilibiliTools implements ExternalToolsPort {
       durationSeconds?: number;
     }
   ): Promise<ExtractVideoKeyframesResult> {
-    const tempDir = mkdtempSync(path.join(tmpdir(), "kokoro-bili-frames-"));
+    const tempDir = this.createJobTempDir("kokoro-bili-frames-");
     const maxFrames = Math.max(1, options?.maxFrames ?? this.maxKeyframes);
 
     try {
@@ -354,6 +372,7 @@ export class YtdlpBilibiliTools implements ExternalToolsPort {
         "-f",
         "bv*[height<=720][ext=mp4]/b[height<=720][ext=mp4]/bv*+ba/b",
         "--no-playlist",
+        ...this.buildCacheArgs(),
         ...buildFfmpegLocationArgs(this.ffmpegPath),
         ...buildCookiesArgs(this.cookiesFile),
         "-o",

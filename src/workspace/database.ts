@@ -266,8 +266,10 @@ function resolveOperationTier(operation: string, explicitTier?: string): string 
 
 export class WorkspaceDatabase {
   private readonly db: DatabaseSync;
+  private readonly sqlitePath: string;
 
   constructor(sqlitePath: string) {
+    this.sqlitePath = sqlitePath;
     if (sqlitePath !== ":memory:") {
       mkdirSync(path.dirname(sqlitePath), { recursive: true });
     }
@@ -1877,6 +1879,13 @@ export class WorkspaceDatabase {
   }
 
   close(): void {
+    if (this.sqlitePath !== ":memory:") {
+      try {
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {
+        // Ignore checkpoint error if DB is already closing or read-only
+      }
+    }
     this.db.close();
   }
 }

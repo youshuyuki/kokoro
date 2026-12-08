@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { NapCatChannel, type NapCatChannelOptions } from "../adapters/napcat/napcat-channel.js";
@@ -10,6 +11,10 @@ import { createDefaultExternalTools } from "../adapters/web/http-web-fetcher.js"
 import type { KokoroRuntime, WebConsoleOptions } from "../domain/types.js";
 import { systemClock } from "../ports/clock.js";
 import { createKokoroRuntime } from "../runtime/create-runtime.js";
+import {
+  DEFAULT_RESEARCH_MAX_STEPS,
+  DEFAULT_RESEARCH_REPEAT_FAILURE_LIMIT
+} from "../tasks/research-runner.js";
 
 export interface KokoroLiveConfig {
   ownerIds: string[];
@@ -17,11 +22,16 @@ export interface KokoroLiveConfig {
   sqlitePath?: string;
   workspaceDir?: string;
   debounceMs: number;
+  researchMaxSteps: number;
+  researchRepeatFailureLimit: number;
+  dailyTokenBudget?: number;
+  softIntentDecayMs?: number;
+  timezoneOffsetMinutes?: number;
   napcat: Pick<NapCatChannelOptions, "wsUrl" | "accessToken" | "selfId" | "channelId">;
   openai: Pick<OpenAIModelGatewayConfig, "router" | "main" | "asr">;
   ytdlp?: Pick<
     YtdlpToolsOptions,
-    "ytdlpPath" | "ffmpegPath" | "cookiesFile" | "timeoutMs"
+    "ytdlpPath" | "ffmpegPath" | "cookiesFile" | "timeoutMs" | "tempDir"
   >;
   web?: WebConsoleOptions;
 }
@@ -56,6 +66,40 @@ function parseDebounceMs(raw: string | undefined): number {
     throw new RangeError(`Invalid KOKORO_DEBOUNCE_MS: ${raw}`);
   }
   return parsed;
+}
+
+function parseOptionalPositiveIntEnv(
+  raw: string | undefined,
+  envName: string
+): number | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  if (!/^[+-]?\d+$/.test(raw)) {
+    throw new RangeError(`Invalid ${envName}: ${raw}`);
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new RangeError(`Invalid ${envName}: ${raw}`);
+  }
+  return parsed;
+}
+
+function parseOptionalFiniteIntEnv(
+  raw: string | undefined,
+  envName: string
+): number | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  if (!/^[+-]?\d+$/.test(raw)) {
+    throw new RangeError(`Invalid ${envName}: ${raw}`);
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new RangeError(`Invalid ${envName}: ${raw}`);
+  }
+  return parsed === 0 ? 0 : parsed;
 }
 
 function resolveRequiredApiKey(
@@ -130,6 +174,28 @@ export function loadKokoroLiveConfig(
   const sqlitePath = readOptionalEnv(env, "KOKORO_SQLITE_PATH");
   const workspaceDir = readOptionalEnv(env, "KOKORO_WORKSPACE_DIR");
   const debounceMs = parseDebounceMs(readOptionalEnv(env, "KOKORO_DEBOUNCE_MS"));
+  const researchMaxSteps =
+    parseOptionalPositiveIntEnv(
+      readOptionalEnv(env, "KOKORO_RESEARCH_MAX_STEPS"),
+      "KOKORO_RESEARCH_MAX_STEPS"
+    ) ?? DEFAULT_RESEARCH_MAX_STEPS;
+  const researchRepeatFailureLimit =
+    parseOptionalPositiveIntEnv(
+      readOptionalEnv(env, "KOKORO_RESEARCH_REPEAT_FAILURE_LIMIT"),
+      "KOKORO_RESEARCH_REPEAT_FAILURE_LIMIT"
+    ) ?? DEFAULT_RESEARCH_REPEAT_FAILURE_LIMIT;
+  const dailyTokenBudget = parseOptionalPositiveIntEnv(
+    readOptionalEnv(env, "KOKORO_DAILY_TOKEN_BUDGET"),
+    "KOKORO_DAILY_TOKEN_BUDGET"
+  );
+  const softIntentDecayMs = parseOptionalPositiveIntEnv(
+    readOptionalEnv(env, "KOKORO_SOFT_INTENT_DECAY_MS"),
+    "KOKORO_SOFT_INTENT_DECAY_MS"
+  );
+  const timezoneOffsetMinutes = parseOptionalFiniteIntEnv(
+    readOptionalEnv(env, "KOKORO_TIMEZONE_OFFSET_MINUTES"),
+    "KOKORO_TIMEZONE_OFFSET_MINUTES"
+  );
   const web = parseWebConfig(env);
 
   const sharedBaseUrl =
@@ -153,6 +219,7 @@ export function loadKokoroLiveConfig(
   const ytdlpPath = readOptionalEnv(env, "KOKORO_YTDLP_PATH");
   const ffmpegPath = readOptionalEnv(env, "KOKORO_FFMPEG_PATH");
   const cookiesFile = readOptionalEnv(env, "KOKORO_BILIBILI_COOKIES_FILE");
+  const ytdlpTempDir = readOptionalEnv(env, "KOKORO_YTDLP_TEMP_DIR");
   const rawYtdlpTimeout = readOptionalEnv(env, "KOKORO_YTDLP_TIMEOUT_MS");
   const ytdlpTimeoutMs = rawYtdlpTimeout ? Number(rawYtdlpTimeout) : undefined;
   if (
@@ -162,11 +229,12 @@ export function loadKokoroLiveConfig(
     throw new RangeError(`Invalid KOKORO_YTDLP_TIMEOUT_MS: ${rawYtdlpTimeout}`);
   }
   const ytdlpConfig =
-    ytdlpPath || ffmpegPath || cookiesFile || ytdlpTimeoutMs !== undefined
+    ytdlpPath || ffmpegPath || cookiesFile || ytdlpTempDir || ytdlpTimeoutMs !== undefined
       ? {
           ...(ytdlpPath ? { ytdlpPath } : {}),
           ...(ffmpegPath ? { ffmpegPath } : {}),
           ...(cookiesFile ? { cookiesFile } : {}),
+          ...(ytdlpTempDir ? { tempDir: ytdlpTempDir } : {}),
           ...(ytdlpTimeoutMs !== undefined ? { timeoutMs: ytdlpTimeoutMs } : {})
         }
       : undefined;
@@ -177,6 +245,11 @@ export function loadKokoroLiveConfig(
     sqlitePath,
     workspaceDir,
     debounceMs,
+    researchMaxSteps,
+    researchRepeatFailureLimit,
+    ...(dailyTokenBudget !== undefined ? { dailyTokenBudget } : {}),
+    ...(softIntentDecayMs !== undefined ? { softIntentDecayMs } : {}),
+    ...(timezoneOffsetMinutes !== undefined ? { timezoneOffsetMinutes } : {}),
     napcat: {
       wsUrl: readOptionalEnv(env, "ONEBOT_WS_URL") ?? "ws://127.0.0.1:3001",
       accessToken: readOptionalEnv(env, "ONEBOT_ACCESS_TOKEN"),
@@ -211,9 +284,12 @@ export function createLiveKokoroRuntimeFromConfig(
     {
       channel,
       modelGateway,
-      externalTools: createDefaultExternalTools(
-        config.ytdlp ? { ytdlp: config.ytdlp } : undefined
-      ),
+      externalTools: createDefaultExternalTools({
+        ytdlp: {
+          ...(config.ytdlp ?? {}),
+          tempDir: config.ytdlp?.tempDir ?? path.join(config.dataDir, "tmp")
+        }
+      }),
       clock: systemClock
     },
     {
@@ -222,6 +298,17 @@ export function createLiveKokoroRuntimeFromConfig(
       sqlitePath: config.sqlitePath,
       workspaceDir: config.workspaceDir,
       debounceMs: config.debounceMs,
+      researchMaxSteps: config.researchMaxSteps,
+      researchRepeatFailureLimit: config.researchRepeatFailureLimit,
+      ...(config.dailyTokenBudget !== undefined
+        ? { dailyTokenBudget: config.dailyTokenBudget }
+        : {}),
+      ...(config.softIntentDecayMs !== undefined
+        ? { softIntentDecayMs: config.softIntentDecayMs }
+        : {}),
+      ...(config.timezoneOffsetMinutes !== undefined
+        ? { timezoneOffsetMinutes: config.timezoneOffsetMinutes }
+        : {}),
       ...(config.web ? { web: config.web } : {})
     }
   );
@@ -241,9 +328,24 @@ export function formatStartupBanner(): string {
   ].join(" ");
 }
 
+export function loadDotEnvIfPresent(
+  envFilePath: string = path.resolve(process.cwd(), ".env")
+): boolean {
+  if (!existsSync(envFilePath)) {
+    return false;
+  }
+  if (typeof process.loadEnvFile === "function") {
+    process.loadEnvFile(envFilePath);
+  }
+  return true;
+}
+
 export async function runCli(
   env: NodeJS.ProcessEnv = process.env
 ): Promise<KokoroRuntime> {
+  if (env === process.env) {
+    loadDotEnvIfPresent();
+  }
   const config = loadKokoroLiveConfig(env);
   const runtime = createLiveKokoroRuntimeFromConfig(config);
   await runtime.start();
