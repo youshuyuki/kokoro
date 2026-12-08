@@ -18,6 +18,7 @@ import type { ExternalToolsPort } from "../ports/external-tools.js";
 import type { ModelGateway } from "../ports/model-gateway.js";
 import { DirectiveHandler } from "../directives/directive-handler.js";
 import { DigestService } from "../digest/digest-service.js";
+import { BilibiliExtractor } from "../extractors/bilibili-extractor.js";
 import { ImageExtractor } from "../extractors/image-extractor.js";
 import { QqForwardExtractor } from "../extractors/qq-forward-extractor.js";
 import { ExtractorRegistry } from "../extractors/registry.js";
@@ -113,6 +114,7 @@ export function createKokoroRuntime(
   });
   const extractorRegistry = new ExtractorRegistry([
     new QqForwardExtractor(),
+    new BilibiliExtractor(),
     new ImageExtractor(),
     new WebPageExtractor(),
     ...(options.customExtractors ?? [])

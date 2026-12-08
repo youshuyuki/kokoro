@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import type {
   AnalyzeImageInput,
   AnalyzeImageResult,
@@ -7,12 +9,18 @@ import type {
   IntentClassificationResult,
   ModelGateway,
   ModelResponse,
+  PodcastChapterItem,
   ReplyDirectiveInput,
   ReplyDirectiveResult,
-  TokenUsage
+  SummarizePodcastChaptersInput,
+  SummarizePodcastChaptersResult,
+  TokenUsage,
+  TranscribeAudioInput,
+  TranscribeAudioResult,
+  TranscribeAudioSegment
 } from "../../ports/model-gateway.js";
 
-export type ModelTier = "router" | "main";
+export type ModelTier = "router" | "main" | "asr";
 
 export interface OpenAIEndpointConfig {
   baseUrl: string;
@@ -25,6 +33,7 @@ export interface OpenAIEndpointConfig {
 export interface OpenAIModelGatewayConfig {
   router: OpenAIEndpointConfig;
   main: OpenAIEndpointConfig;
+  asr?: OpenAIEndpointConfig;
   fetch?: typeof globalThis.fetch;
 }
 
@@ -64,6 +73,117 @@ export function resolveChatCompletionsUrl(baseUrl: string): string {
     return `${trimmed}/chat/completions`;
   }
   return `${trimmed}/v1/chat/completions`;
+}
+
+export function resolveAudioTranscriptionsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (trimmed.endsWith("/audio/transcriptions")) {
+    return trimmed;
+  }
+  if (trimmed.endsWith("/v1")) {
+    return `${trimmed}/audio/transcriptions`;
+  }
+  return `${trimmed}/v1/audio/transcriptions`;
+}
+
+/** Splits a transcript along line boundaries into bounded chunks for Map-Reduce summarization. */
+export function splitTranscriptIntoChunks(
+  transcript: string,
+  maxChunkChars = 6000
+): string[] {
+  const normalized = transcript.trim();
+  if (!normalized) {
+    return [];
+  }
+  const limit = Math.max(500, maxChunkChars);
+  if (normalized.length <= limit) {
+    return [normalized];
+  }
+
+  const lines = normalized.split(/\r?\n/);
+  const chunks: string[] = [];
+  let current = "";
+
+  for (const line of lines) {
+    if (current.length > 0 && current.length + 1 + line.length > limit) {
+      chunks.push(current);
+      current = "";
+    }
+    if (line.length > limit) {
+      if (current.length > 0) {
+        chunks.push(current);
+        current = "";
+      }
+      for (let offset = 0; offset < line.length; offset += limit) {
+        chunks.push(line.slice(offset, offset + limit));
+      }
+      continue;
+    }
+    current = current.length > 0 ? `${current}\n${line}` : line;
+  }
+
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+function normalizeStartTimeLabel(raw: unknown): string | undefined {
+  if (typeof raw !== "string") {
+    return undefined;
+  }
+  const stripped = raw.trim().replace(/^\[+|\]+$/g, "").trim();
+  return stripped.length > 0 ? stripped : undefined;
+}
+
+function parseChaptersArray(value: unknown): PodcastChapterItem[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const chapters: PodcastChapterItem[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    if (!title) {
+      continue;
+    }
+    const startTime = normalizeStartTimeLabel(item.startTime);
+    const summary =
+      typeof item.summary === "string" && item.summary.trim().length > 0
+        ? item.summary.trim()
+        : undefined;
+    chapters.push({
+      title,
+      ...(startTime ? { startTime } : {}),
+      ...(summary ? { summary } : {})
+    });
+  }
+  return chapters;
+}
+
+function sumTokenUsages(usages: TokenUsage[]): TokenUsage {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let model: string | undefined;
+
+  for (const u of usages) {
+    inputTokens += u.inputTokens;
+    outputTokens += u.outputTokens;
+    totalTokens += u.totalTokens;
+    if (u.model) {
+      model = u.model;
+    }
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(model ? { model } : {})
+  };
 }
 
 function extractMessageText(content: unknown): string {
@@ -153,7 +273,7 @@ export class OpenAIModelGateway implements ModelGateway {
   }
 
   async completeJson<T>(
-    tier: ModelTier,
+    tier: "router" | "main",
     messages: OpenAIChatMessage[],
     options?: {
       temperature?: number;
@@ -327,12 +447,22 @@ export class OpenAIModelGateway implements ModelGateway {
         ? [{ type: "text", text: promptText }, ...imageParts]
         : promptText;
 
+    const isBilibiliVideo =
+      input.extractMetadata?.sourceKind === "bilibili_video" ||
+      Boolean(input.extractionMethod?.startsWith("bilibili"));
+
     const messages: OpenAIChatMessage[] = [
       {
         role: "system",
         content: [
           "You are Kokoro's capture digestor.",
           "Synthesize the Owner's captured links, annotations, extracted page content, and images into a concise structured knowledge card.",
+          ...(isBilibiliVideo
+            ? [
+                "For Bilibili videos, use the Owner's Profile to produce a clear personalized worthWatching verdict and 3-5 core keyPoints.",
+                "If chapters are present in extractMetadata, preserve concise timestamped chapter highlights in summary/keyPoints."
+              ]
+            : []),
           'Respond strictly as a JSON object: {"title":"...","summary":"...","keyPoints":["..."],"tags":["..."],"worthWatching":"optional string"}.'
         ].join(" ")
       },
@@ -362,13 +492,17 @@ export class OpenAIModelGateway implements ModelGateway {
           parsed.worthWatching.trim().length > 0
             ? parsed.worthWatching.trim()
             : undefined;
+        const parsedChapters = parseChaptersArray(parsed.chapters);
 
         return {
           title,
           summary,
           keyPoints,
           tags,
-          ...(worthWatching ? { worthWatching } : {})
+          ...(worthWatching ? { worthWatching } : {}),
+          ...(parsedChapters.length > 0
+            ? { extractMetadata: { chapters: parsedChapters } }
+            : {})
         };
       }
     });
@@ -403,11 +537,19 @@ export class OpenAIModelGateway implements ModelGateway {
         );
       }
     } else {
-      const singleUrl =
+      let singleUrl =
         input.dataUrl ??
         (input.base64
           ? `data:${input.mimeType ?? "image/jpeg"};base64,${input.base64}`
           : input.imageUrl);
+      if (!singleUrl && input.filePath) {
+        const bytes = await readFile(input.filePath);
+        const ext = path.extname(input.filePath).toLowerCase();
+        const mime =
+          input.mimeType ??
+          (ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg");
+        singleUrl = `data:${mime};base64,${bytes.toString("base64")}`;
+      }
       if (singleUrl && /^(?:https?:\/\/|data:image\/)/i.test(singleUrl)) {
         resolvedImages.push({
           url: singleUrl.trim(),
@@ -536,5 +678,280 @@ export class OpenAIModelGateway implements ModelGateway {
         return { replyText };
       }
     });
+  }
+
+  async transcribeAudio(
+    input: TranscribeAudioInput
+  ): Promise<ModelResponse<TranscribeAudioResult>> {
+    const endpoint = this.config.asr ?? {
+      ...this.config.main,
+      model: "whisper-1"
+    };
+    const model = input.model ?? endpoint.model;
+    const url = resolveAudioTranscriptionsUrl(endpoint.baseUrl);
+
+    let audioBytes: Uint8Array;
+    if (input.audioBuffer) {
+      audioBytes = input.audioBuffer;
+    } else if (input.filePath) {
+      audioBytes = await readFile(input.filePath);
+    } else {
+      throw new Error("transcribeAudio requires either audioBuffer or filePath");
+    }
+
+    const fileName =
+      input.fileName ??
+      (input.filePath ? path.basename(input.filePath) : "audio.mp3");
+    const mimeType = input.mimeType ?? "audio/mpeg";
+    const responseFormat = input.responseFormat ?? "verbose_json";
+
+    const formData = new FormData();
+    const copy = new Uint8Array(audioBytes.byteLength);
+    copy.set(audioBytes);
+    formData.append("file", new Blob([copy], { type: mimeType }), fileName);
+    formData.append("model", model);
+    formData.append("response_format", responseFormat);
+    if (input.language) {
+      formData.append("language", input.language);
+    }
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${endpoint.apiKey}`,
+      ...endpoint.extraHeaders
+    };
+    delete headers["Content-Type"];
+    delete headers["content-type"];
+
+    const signal =
+      endpoint.timeoutMs !== undefined && endpoint.timeoutMs > 0
+        ? AbortSignal.timeout(endpoint.timeoutMs)
+        : undefined;
+
+    const response = await this.fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: formData,
+      signal
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => "");
+      throw new Error(
+        `OpenAI ASR API error (${response.status}) on asr tier (${model}): ${errorText.slice(0, 300)}`
+      );
+    }
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    const rawText = await response.text();
+    let parsedJson: Record<string, unknown> | undefined;
+    if (contentType.includes("json") || rawText.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (isRecord(parsed)) {
+          parsedJson = parsed;
+        }
+      } catch {
+        // Fallback to plain text
+      }
+    }
+
+    const text =
+      parsedJson && typeof parsedJson.text === "string"
+        ? parsedJson.text.trim()
+        : rawText.trim();
+    const language =
+      parsedJson && typeof parsedJson.language === "string"
+        ? parsedJson.language.trim()
+        : undefined;
+    const durationSeconds =
+      parsedJson &&
+      typeof parsedJson.duration === "number" &&
+      Number.isFinite(parsedJson.duration)
+        ? parsedJson.duration
+        : input.durationSeconds;
+
+    const segments: TranscribeAudioSegment[] = [];
+    if (parsedJson && Array.isArray(parsedJson.segments)) {
+      for (const seg of parsedJson.segments) {
+        if (!isRecord(seg)) {
+          continue;
+        }
+        const startSeconds = toFiniteNumber(seg.start, -1);
+        const endSeconds = toFiniteNumber(seg.end, startSeconds);
+        const segText = typeof seg.text === "string" ? seg.text.trim() : "";
+        if (startSeconds >= 0 && segText.length > 0) {
+          segments.push({ startSeconds, endSeconds, text: segText });
+        }
+      }
+    }
+
+    let usage: TokenUsage;
+    const rawUsage = parsedJson && isRecord(parsedJson.usage) ? parsedJson.usage : undefined;
+    if (rawUsage) {
+      const inputTokens = toFiniteNumber(
+        rawUsage.input_tokens ?? rawUsage.prompt_tokens,
+        0
+      );
+      const outputTokens = toFiniteNumber(
+        rawUsage.output_tokens ?? rawUsage.completion_tokens,
+        0
+      );
+      const totalTokens = toFiniteNumber(
+        rawUsage.total_tokens,
+        inputTokens + outputTokens
+      );
+      usage = {
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        model
+      };
+    } else {
+      const estimatedDuration = durationSeconds ?? 0;
+      const estimatedInput =
+        estimatedDuration > 0
+          ? Math.max(1, Math.round(estimatedDuration * 10))
+          : Math.max(1, Math.ceil(text.length / 4));
+      const estimatedOutput = Math.max(1, Math.ceil(text.length / 4));
+      usage = {
+        inputTokens: estimatedInput,
+        outputTokens: estimatedOutput,
+        totalTokens: estimatedInput + estimatedOutput,
+        model
+      };
+    }
+
+    return {
+      data: {
+        text,
+        ...(language ? { language } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+        ...(segments.length > 0 ? { segments } : {})
+      },
+      usage
+    };
+  }
+
+  async summarizePodcastChapters(
+    input: SummarizePodcastChaptersInput
+  ): Promise<ModelResponse<SummarizePodcastChaptersResult>> {
+    const chunks = splitTranscriptIntoChunks(
+      input.transcript,
+      input.maxChunkChars ?? 6000
+    );
+    const usages: TokenUsage[] = [];
+
+    let mappedSections: Array<{
+      chunkIndex: number;
+      chapters: PodcastChapterItem[];
+      keyPoints: string[];
+    }> = [];
+
+    if (chunks.length > 1) {
+      for (let i = 0; i < chunks.length; i++) {
+        const mapResponse = await this.completeJson<{
+          chapters: PodcastChapterItem[];
+          keyPoints: string[];
+        }>(
+          "main",
+          [
+            {
+              role: "system",
+              content: [
+                "You are Kokoro's podcast chapter mapper (Map step).",
+                "Extract timestamped chapter segments and key points from this transcript chunk without omitting concrete facts.",
+                'Respond strictly as JSON: {"chapters":[{"title":"...","startTime":"MM:SS or HH:MM:SS","summary":"..."}],"keyPoints":["..."]}.'
+              ].join(" ")
+            },
+            {
+              role: "user",
+              content: JSON.stringify({
+                title: input.title,
+                chunkIndex: i + 1,
+                totalChunks: chunks.length,
+                durationSeconds: input.durationSeconds,
+                transcriptChunk: chunks[i]
+              })
+            }
+          ],
+          {
+            parse: (parsed) => ({
+              chapters: parseChaptersArray(parsed.chapters),
+              keyPoints: toStringArray(parsed.keyPoints)
+            })
+          }
+        );
+        usages.push(mapResponse.usage);
+        mappedSections.push({
+          chunkIndex: i + 1,
+          chapters: mapResponse.data.chapters,
+          keyPoints: mapResponse.data.keyPoints
+        });
+      }
+    }
+
+    const reduceResponse = await this.completeJson<SummarizePodcastChaptersResult>(
+      "main",
+      [
+        {
+          role: "system",
+          content: [
+            "You are Kokoro's long-podcast synthesizer (Reduce step).",
+            "Synthesize the Owner's long-form podcast metadata, comments, visual findings, annotations, and mapped transcript segments into a cohesive timestamped chapter breakdown and personalized worthWatching judgment.",
+            'Respond strictly as JSON: {"title":"optional string","summary":"...","worthWatching":"optional string","chapters":[{"title":"...","startTime":"MM:SS or HH:MM:SS","summary":"..."}],"keyPoints":["..."],"tags":["..."]}.'
+          ].join(" ")
+        },
+        {
+          role: "user",
+          content: JSON.stringify({
+            captureId: input.captureId,
+            title: input.title,
+            durationSeconds: input.durationSeconds,
+            ...(mappedSections.length > 0
+              ? { mappedSegments: mappedSections }
+              : { transcript: chunks[0] ?? input.transcript }),
+            topComments: input.topComments ?? [],
+            annotations: input.annotations ?? [],
+            visualFindings: input.visualFindings ?? [],
+            profileContext: input.profileContext
+          })
+        }
+      ],
+      {
+        parse: (parsed) => {
+          const title =
+            typeof parsed.title === "string" && parsed.title.trim().length > 0
+              ? parsed.title.trim()
+              : input.title;
+          const summary =
+            typeof parsed.summary === "string" && parsed.summary.trim().length > 0
+              ? parsed.summary.trim()
+              : input.title ?? "长播客章节总结";
+          const chapters = parseChaptersArray(parsed.chapters);
+          const keyPoints = toStringArray(parsed.keyPoints);
+          const tags = toStringArray(parsed.tags);
+          const worthWatching =
+            typeof parsed.worthWatching === "string" &&
+            parsed.worthWatching.trim().length > 0
+              ? parsed.worthWatching.trim()
+              : undefined;
+
+          return {
+            ...(title ? { title } : {}),
+            summary,
+            chapters,
+            keyPoints,
+            ...(tags.length > 0 ? { tags } : {}),
+            ...(worthWatching ? { worthWatching } : {})
+          };
+        }
+      }
+    );
+
+    usages.push(reduceResponse.usage);
+    return {
+      data: reduceResponse.data,
+      usage: sumTokenUsages(usages)
+    };
   }
 }

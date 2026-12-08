@@ -75,4 +75,34 @@ describe("CLI live bootstrap configuration", () => {
       })
     ).toThrow(/KOKORO_OWNER_IDS/);
   });
+
+  test("parses optional ASR endpoint and yt-dlp / Bilibili cookies env configuration", () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "kokoro-cli-asr-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+
+    const config = loadKokoroLiveConfig({
+      KOKORO_OWNER_IDS: "987654321",
+      KOKORO_DATA_DIR: dataDir,
+      OPENAI_API_KEY: "shared-key",
+      KOKORO_ASR_BASE_URL: "https://asr.example.com/v1",
+      KOKORO_ASR_API_KEY: "asr-key",
+      KOKORO_ASR_MODEL: "whisper-large-v3",
+      KOKORO_YTDLP_PATH: "/opt/bin/yt-dlp",
+      KOKORO_FFMPEG_PATH: "/opt/bin/ffmpeg",
+      KOKORO_BILIBILI_COOKIES_FILE: "/data/cookies.txt",
+      KOKORO_YTDLP_TIMEOUT_MS: "60000"
+    });
+
+    expect(config.openai.asr).toEqual({
+      baseUrl: "https://asr.example.com/v1",
+      apiKey: "asr-key",
+      model: "whisper-large-v3"
+    });
+    expect(config.ytdlp).toEqual({
+      ytdlpPath: "/opt/bin/yt-dlp",
+      ffmpegPath: "/opt/bin/ffmpeg",
+      cookiesFile: "/data/cookies.txt",
+      timeoutMs: 60_000
+    });
+  });
 });

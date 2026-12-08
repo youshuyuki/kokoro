@@ -363,6 +363,8 @@ export class CaptureDigestor {
     const shareCards: ShareCardMetadata[] = extractShareCardsFromSourceItems(
       current.sourceItems
     );
+    const initialProfile = this.profileStore.load();
+    const initialProfileContext = formatProfileContext(initialProfile);
 
     const extraction = await this.extractorRegistry.extract({
       capture: current,
@@ -372,6 +374,8 @@ export class CaptureDigestor {
       channel: this.channel,
       modelGateway: this.modelGateway,
       externalTools: this.externalTools,
+      profile: initialProfile,
+      profileContext: initialProfileContext,
       recordUsage: (operation, usage) => {
         if (!this.isStopped) {
           this.db.recordUsage(operation, usage, this.clock.now().getTime());
@@ -463,59 +467,87 @@ export class CaptureDigestor {
         ? Array.from(new Set(extractionErrors)).join("；")
         : undefined;
 
-    try {
-      const response = await this.modelGateway.digestCapture({
-        captureId: latest.id,
-        rawText: latest.rawText,
-        annotations: latest.rawAnnotations,
-        links: mergedLinks,
-        extractedPages: extractedPages.length > 0 ? extractedPages : undefined,
-        ...(extractedContent ? { extractedContent } : {}),
-        ...(extractionMethod ? { extractionMethod } : {}),
-        extractionQuality,
-        ...(initialExtractionError
-          ? { extractionError: initialExtractionError }
-          : {}),
-        ...(latestShareCards.length > 0 ? { shareCards: latestShareCards } : {}),
-        sourceItems: latest.sourceItems,
-        profileContext,
-        profile: liveProfile,
-        relatedCandidates:
-          preRelatedCandidates.length > 0 ? preRelatedCandidates : undefined,
-        extractMetadata: latest.extractMetadata
-      });
+    const mergedInputMetadata: CaptureExtractMetadata | undefined = (() => {
+      const combined: CaptureExtractMetadata = {
+        ...(latest.extractMetadata ?? {}),
+        ...(extraction.extractMetadata ?? {})
+      };
+      return Object.keys(combined).length > 0 ? combined : undefined;
+    })();
 
-      if (this.isStopped) {
-        return undefined;
-      }
+    const usePrecomputedDigest =
+      extraction.precomputedDigest !== undefined &&
+      extraction.extractorRuns.length === 1;
 
-      this.db.recordUsage("digestCapture", response.usage, this.clock.now().getTime());
-      title = response.data.title || title;
-      summary = response.data.summary || summary;
-      keyPoints = response.data.keyPoints ?? keyPoints;
-      tags = response.data.tags ?? [];
-      modelProvidedRelations = response.data.relatedCaptures;
-      modelProvidedMetadata = response.data.extractMetadata;
+    if (usePrecomputedDigest && extraction.precomputedDigest) {
+      const pre = extraction.precomputedDigest;
+      title = pre.title || title;
+      summary = pre.summary || summary;
+      keyPoints = pre.keyPoints ?? keyPoints;
+      tags = pre.tags ?? [];
+      modelProvidedRelations = pre.relatedCaptures;
+      modelProvidedMetadata = pre.extractMetadata;
       worthWatching =
-        response.data.worthWatching ??
+        pre.worthWatching ??
         deriveFallbackWorthWatching(
           liveProfile,
           [title, summary, ...keyPoints, ...tags, latest.rawText, extractedText].join("\n")
         );
-    } catch (error) {
-      if (this.isStopped) {
-        return undefined;
+    } else {
+      try {
+        const response = await this.modelGateway.digestCapture({
+          captureId: latest.id,
+          rawText: latest.rawText,
+          annotations: latest.rawAnnotations,
+          links: mergedLinks,
+          extractedPages: extractedPages.length > 0 ? extractedPages : undefined,
+          ...(extractedContent ? { extractedContent } : {}),
+          ...(extractionMethod ? { extractionMethod } : {}),
+          extractionQuality,
+          ...(initialExtractionError
+            ? { extractionError: initialExtractionError }
+            : {}),
+          ...(latestShareCards.length > 0 ? { shareCards: latestShareCards } : {}),
+          sourceItems: latest.sourceItems,
+          profileContext,
+          profile: liveProfile,
+          relatedCandidates:
+            preRelatedCandidates.length > 0 ? preRelatedCandidates : undefined,
+          extractMetadata: mergedInputMetadata
+        });
+
+        if (this.isStopped) {
+          return undefined;
+        }
+
+        this.db.recordUsage("digestCapture", response.usage, this.clock.now().getTime());
+        title = response.data.title || title;
+        summary = response.data.summary || summary;
+        keyPoints = response.data.keyPoints ?? keyPoints;
+        tags = response.data.tags ?? [];
+        modelProvidedRelations = response.data.relatedCaptures;
+        modelProvidedMetadata = response.data.extractMetadata;
+        worthWatching =
+          response.data.worthWatching ??
+          deriveFallbackWorthWatching(
+            liveProfile,
+            [title, summary, ...keyPoints, ...tags, latest.rawText, extractedText].join("\n")
+          );
+      } catch (error) {
+        if (this.isStopped) {
+          return undefined;
+        }
+        extractionQuality = "limited";
+        const modelReason =
+          error instanceof Error ? error.message : String(error);
+        if (modelReason) {
+          extractionErrors.push(`摘要模型异常: ${modelReason}`);
+        }
+        worthWatching = deriveFallbackWorthWatching(
+          liveProfile,
+          [title, summary, ...keyPoints, latest.rawText, extractedText].join("\n")
+        );
       }
-      extractionQuality = "limited";
-      const modelReason =
-        error instanceof Error ? error.message : String(error);
-      if (modelReason) {
-        extractionErrors.push(`摘要模型异常: ${modelReason}`);
-      }
-      worthWatching = deriveFallbackWorthWatching(
-        liveProfile,
-        [title, summary, ...keyPoints, latest.rawText, extractedText].join("\n")
-      );
     }
 
     const finalExtractionError =
@@ -562,8 +594,17 @@ export class CaptureDigestor {
     const mergedExtractMetadata: CaptureExtractMetadata | undefined = (() => {
       const merged: CaptureExtractMetadata = {
         ...(latest.extractMetadata ?? {}),
+        ...(extraction.extractMetadata ?? {}),
         ...(modelProvidedMetadata ?? {})
       };
+      if (
+        extraction.extractMetadata?.chapters &&
+        extraction.extractMetadata.chapters.length > 0 &&
+        (!modelProvidedMetadata?.chapters ||
+          modelProvidedMetadata.chapters.length === 0)
+      ) {
+        merged.chapters = extraction.extractMetadata.chapters;
+      }
       if (extractedPages.length > 0) {
         merged.extractedPages = extractedPages;
       }
@@ -645,7 +686,10 @@ export class CaptureDigestor {
       for (const link of candidateLinks) {
         try {
           const result = await this.externalTools.extractBilibiliKeyframes(link.url, {
-            instruction
+            instruction,
+            ...(capture.extractMetadata?.durationSeconds !== undefined
+              ? { durationSeconds: capture.extractMetadata.durationSeconds }
+              : {})
           });
           if (this.isStopped) {
             return undefined;
@@ -774,6 +818,15 @@ export class CaptureDigestor {
     let worthWatching = capture.worthWatching;
     let finalMetadata = nextMetadataBase;
 
+    const updatedExtractionMethod =
+      frames.length > 0
+        ? capture.extractionMethod
+          ? capture.extractionMethod.includes("keyframes")
+            ? capture.extractionMethod
+            : `${capture.extractionMethod}+keyframes`
+          : "bilibili_keyframes"
+        : capture.extractionMethod;
+
     try {
       const response = await this.modelGateway.digestCapture({
         captureId: capture.id,
@@ -781,6 +834,12 @@ export class CaptureDigestor {
         annotations: capture.rawAnnotations,
         links: capture.originalLinks,
         extractedPages: capture.extractMetadata?.extractedPages,
+        ...(capture.extractedContent
+          ? { extractedContent: capture.extractedContent }
+          : {}),
+        ...(updatedExtractionMethod
+          ? { extractionMethod: updatedExtractionMethod }
+          : {}),
         sourceItems: capture.sourceItems,
         profileContext,
         profile: liveProfile,
@@ -831,6 +890,9 @@ export class CaptureDigestor {
     const updated = this.db.updateCaptureDigestion({
       captureId: capture.id,
       extractionQuality: "full",
+      ...(updatedExtractionMethod
+        ? { extractionMethod: updatedExtractionMethod }
+        : {}),
       title,
       summary,
       keyPoints,

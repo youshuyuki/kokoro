@@ -57,6 +57,7 @@ export interface CompleteCaptureParams {
 export interface UpdateCaptureDigestionParams {
   captureId: string;
   extractionQuality: ExtractionQuality;
+  extractionMethod?: string;
   title: string;
   summary: string;
   keyPoints: string[];
@@ -781,6 +782,7 @@ export class WorkspaceDatabase {
           UPDATE captures
           SET digestion_status = 'completed',
               extraction_quality = ?,
+              extraction_method = COALESCE(?, extraction_method),
               title = ?,
               summary = ?,
               key_points_json = ?,
@@ -796,6 +798,7 @@ export class WorkspaceDatabase {
         `)
         .run(
           params.extractionQuality,
+          params.extractionMethod ?? null,
           params.title,
           params.summary,
           JSON.stringify(params.keyPoints),

@@ -16,6 +16,75 @@ export interface VideoMetadata {
   extractionStatus: "full" | "limited";
 }
 
+export interface BilibiliSubtitleTrack {
+  lang: string;
+  ext: string;
+  url?: string;
+  data?: string;
+  isAuto?: boolean;
+}
+
+export interface BilibiliComment {
+  id?: string;
+  author?: string;
+  authorId?: string;
+  text: string;
+  likeCount?: number;
+  timestampSeconds?: number;
+  parent?: string;
+}
+
+export interface SubtitleCue {
+  startSeconds: number;
+  endSeconds?: number;
+  text: string;
+}
+
+export interface BilibiliVideoProbeResult {
+  url: string;
+  videoId?: string;
+  title?: string;
+  description?: string;
+  durationSeconds?: number;
+  tags?: string[];
+  uploader?: string;
+  uploaderId?: string;
+  thumbnailUrl?: string;
+  viewCount?: number;
+  likeCount?: number;
+  subtitlesAvailable?: boolean;
+  subtitleTracks?: BilibiliSubtitleTrack[];
+  inlineSubtitlesText?: string;
+  subtitleLanguage?: string;
+  subtitleCues?: SubtitleCue[];
+  topComments?: BilibiliComment[];
+  extractionStatus: "full" | "limited";
+  errorReason?: string;
+}
+
+export interface BilibiliSubtitlesResult {
+  url: string;
+  language?: string;
+  ext?: string;
+  text?: string;
+  cues?: SubtitleCue[];
+  topComments?: BilibiliComment[];
+  extractionStatus: "full" | "limited";
+  errorReason?: string;
+}
+
+export interface BilibiliAudioResult {
+  url: string;
+  filePath?: string;
+  audioBuffer?: Uint8Array;
+  mimeType?: string;
+  fileName?: string;
+  durationSeconds?: number;
+  cleanup?: () => Promise<void> | void;
+  extractionStatus: "full" | "limited";
+  errorReason?: string;
+}
+
 export interface ExtractedKeyframe {
   timestampSeconds?: number;
   url?: string;
@@ -42,9 +111,19 @@ export interface WebSearchResultItem {
 export interface ExternalToolsPort {
   fetchWebPage?(url: string): Promise<WebPageContent | undefined>;
   probeVideoMetadata?(url: string): Promise<VideoMetadata | undefined>;
+  probeBilibiliVideo?(url: string): Promise<BilibiliVideoProbeResult | undefined>;
+  fetchBilibiliSubtitles?(
+    url: string,
+    options?: { probe?: BilibiliVideoProbeResult }
+  ): Promise<BilibiliSubtitlesResult | undefined>;
+  extractBilibiliAudio?(url: string): Promise<BilibiliAudioResult | undefined>;
   extractBilibiliKeyframes?(
     url: string,
-    options?: { maxFrames?: number; instruction?: string }
+    options?: {
+      maxFrames?: number;
+      instruction?: string;
+      durationSeconds?: number;
+    }
   ): Promise<ExtractVideoKeyframesResult | undefined>;
   webSearch?(query: string): Promise<WebSearchResultItem[]>;
 }
