@@ -1,4 +1,4 @@
-FROM node:24-slim AS builder
+FROM node:24-bookworm-slim AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -8,7 +8,7 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
-FROM node:24-slim AS runtime
+FROM node:24-bookworm-slim AS runtime
 WORKDIR /app
 
 RUN apt-get update \

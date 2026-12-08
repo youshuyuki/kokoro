@@ -62,7 +62,7 @@
 | **三档云端模型** | `OPENAI_BASE_URL` / `OPENAI_API_KEY` | `https://api.openai.com/v1` | 共享回退地址与密钥 |
 | | `KOKORO_ROUTER_BASE_URL` / `_API_KEY` / `_MODEL` | `gpt-4o-mini` | 路由档：意图判定、**Profile** 增量提取、**Attention Gate** 评估 |
 | | `KOKORO_MAIN_BASE_URL` / `_API_KEY` / `_MODEL` | `gpt-4o` | 主推理/多模态档：摘要、截图/关键帧视觉理解、问答与深度调研 |
-| | `KOKORO_ASR_BASE_URL` / `_API_KEY` / `_MODEL` | `whisper-1` | 云端 ASR 档：无字幕 B 站视频音轨转写（`/v1/audio/transcriptions`） |
+| | `KOKORO_ASR_BASE_URL` / `_API_KEY` / `_MODEL` | `whisper-1` | 云端 ASR 档：无字幕 B 站视频音轨转写（`/v1/audio/transcriptions`）；无语音转写端点时留空即可跳过音频下载 |
 | **媒体提取** | `KOKORO_YTDLP_PATH` / `KOKORO_FFMPEG_PATH` | 系统 `PATH` | 独立 `yt-dlp` 与 `ffmpeg` 可执行路径（镜像内预设 `/usr/local/bin/yt-dlp` 与 `/usr/bin/ffmpeg`） |
 | | `KOKORO_BILIBILI_COOKIES_FILE` | *(空)* | 可选 B 站 cookies 文件路径（容器内建议使用 `/app/data/cookies.txt`） |
 | | `KOKORO_YTDLP_TIMEOUT_MS` / `KOKORO_YTDLP_TEMP_DIR` | `45000` / `<DATA_DIR>/tmp` | 提取超时与临时目录（默认严控在 `KOKORO_DATA_DIR/tmp` 内） |
@@ -111,7 +111,7 @@ npm start
 
 ## Docker Compose 一键启停指南
 
-`docker-compose.yml` 同时编排 `napcat`（`mlikiowa/napcat-docker:latest`）与 `kokoro`（基于 `node:24-slim` 内置 `ffmpeg` 与独立 `yt-dlp`），全部持久化数据卷收敛于宿主机 `./data/`，且仅向本机 `127.0.0.1` 暴露 Web 端口。
+`docker-compose.yml` 同时编排 `napcat`（默认 `ghcr.io/napneko/nodenapcat:latest`，可通过 `NAPCAT_IMAGE` 覆盖）与 `kokoro`（基于 `node:24-bookworm-slim` 内置 `ffmpeg` 与独立 `yt-dlp`），全部持久化数据卷收敛于宿主机 `./data/`（NapCat 会话持久化挂载至 `/root/.config/QQ`），且仅向本机 `127.0.0.1` 暴露 Web 端口。
 
 ### 1. 准备配置与校验编排
 

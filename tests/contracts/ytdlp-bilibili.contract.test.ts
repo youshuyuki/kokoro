@@ -416,7 +416,7 @@ describe("yt-dlp / Bilibili parser contract", () => {
       }
     });
 
-    const result = await gateway.transcribeAudio({
+    const result = await gateway.transcribeAudio!({
       captureId: "cap_asr_1",
       audioBuffer: Uint8Array.from([0x49, 0x44, 0x33, 0x03]),
       fileName: "BV1noSub.mp3",
@@ -449,11 +449,17 @@ describe("yt-dlp / Bilibili parser contract", () => {
 
     failAsr = true;
     await expect(
-      gateway.transcribeAudio({
+      gateway.transcribeAudio!({
         audioBuffer: Uint8Array.from([1, 2, 3]),
         fileName: "fail.mp3"
       })
     ).rejects.toThrow(/502/);
+
+    const gatewayWithoutAsr = new OpenAIModelGateway({
+      router: { baseUrl: "http://127.0.0.1:1/v1", apiKey: "r-key", model: "gpt-4o-mini" },
+      main: { baseUrl: "http://127.0.0.1:2/v1", apiKey: "m-key", model: "gpt-4o" }
+    });
+    expect(gatewayWithoutAsr.transcribeAudio).toBeUndefined();
   });
 
   test("OpenAIModelGateway.summarizePodcastChapters executes Map-Reduce over main tier for > 20 min podcasts and aggregates TokenUsage", async () => {

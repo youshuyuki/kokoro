@@ -304,6 +304,19 @@ async function extractSpeechFromVideo(
   }
 
   // Only fall back to audio extraction + cloud ASR when no usable subtitles exist
+  if (typeof context.modelGateway.transcribeAudio !== "function") {
+    return {
+      transcript: "",
+      source: "none",
+      comments,
+      durationSeconds,
+      errored: true,
+      error: speechError
+        ? `${speechError}；未配置云端语音转写 (ASR)`
+        : "未获取到视频字幕且未配置云端语音转写 (ASR)，可配置 B 站 cookies.txt 或云端 ASR 端点"
+    };
+  }
+
   if (typeof context.externalTools.extractBilibiliAudio !== "function") {
     return {
       transcript: "",
@@ -331,17 +344,6 @@ async function extractSpeechFromVideo(
         durationSeconds,
         errored: true,
         error: audioRes?.errorReason ?? speechError ?? "音频提取失败"
-      };
-    }
-
-    if (typeof context.modelGateway.transcribeAudio !== "function") {
-      return {
-        transcript: "",
-        source: "none",
-        comments,
-        durationSeconds,
-        errored: true,
-        error: speechError ?? "未配置云端语音转写 (ASR) 服务"
       };
     }
 

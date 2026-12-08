@@ -849,4 +849,47 @@ describe("NapCat OneBot 11 protocol contract", () => {
     await expect.poll(() => received.length, { timeout: 2000 }).toBe(1);
     expect(received[0].text).toBe("cold start catchup ready");
   });
+
+  test("NapCatChannel.fetchPrivateHistory returns [] on NapCat empty-history retcode 1200 (消息0不存在) and rethrows real errors", async () => {
+    const mock = await startMockNapCatServer();
+    let historyMode: "empty_1200" | "real_error" = "empty_1200";
+    mock.setActionHandler((req, ws) => {
+      if (req.action === "get_friend_msg_history") {
+        if (historyMode === "empty_1200") {
+          ws.send(
+            JSON.stringify({
+              status: "failed",
+              retcode: 1200,
+              message: "消息0不存在",
+              wording: "消息0不存在",
+              echo: req.echo
+            })
+          );
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            status: "failed",
+            retcode: 100,
+            message: "internal error",
+            wording: "internal error",
+            echo: req.echo
+          })
+        );
+      }
+    });
+
+    const channel = new NapCatChannel({
+      wsUrl: mock.url,
+      channelId: "qq-napcat",
+      retryOnInitialConnect: false
+    });
+    cleanups.push(() => channel.stop());
+    await channel.start(() => {});
+
+    await expect(channel.fetchPrivateHistory!("2297472882")).resolves.toEqual([]);
+
+    historyMode = "real_error";
+    await expect(channel.fetchPrivateHistory!("2297472882")).rejects.toThrow(/100/);
+  });
 });

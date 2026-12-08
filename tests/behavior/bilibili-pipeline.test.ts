@@ -975,9 +975,59 @@ describe("Kokoro Bilibili tiered video pipeline behavior", () => {
     await channel.emitInbound({ messageId: "pod-fb-pull", text: "看看" });
     await runtime.whenIdle();
     expect(channel.sentForwardDigests).toHaveLength(1);
-    expect(
+    await expect.poll(() =>
       channel.sentForwardDigests[0].payload.entries[0].chapters?.length
     ).toBeGreaterThanOrEqual(2);
+
+    await runtime.stop();
+  });
+
+  test("skips extractBilibiliAudio when cloud ASR is unconfigured and degrades cleanly with limited guidance", async () => {
+    const dataDir = createTempDataDir();
+    const clock = new VirtualClock();
+    const channel = new FakeChannelPort(clock);
+    const modelGateway = new FakeModelGateway();
+    const externalTools = new FakeExternalToolsPort();
+
+    externalTools.onProbeBilibiliVideo = async (url) => ({
+      url,
+      videoId: "BV1NoAsrCfg",
+      title: "需要登录后才能拉 AI 字幕的科普视频",
+      durationSeconds: 360,
+      subtitlesAvailable: false,
+      coverImageUrl: "https://i0.hdslb.com/bfs/archive/no-asr-cover.jpg",
+      topComments: [{ author: "热心评论", text: "UP 主这里讲得挺直白" }],
+      extractionStatus: "full"
+    });
+    externalTools.onExtractBilibiliAudio = async () => {
+      throw new Error("extractBilibiliAudio must not run when cloud ASR is unconfigured");
+    };
+
+    const runtime = registerRuntime(
+      createKokoroRuntime(
+        { channel, modelGateway, externalTools, clock },
+        { ownerIds: ["owner-1"], dataDir, debounceMs: 30_000 }
+      )
+    );
+
+    await runtime.start();
+    await channel.emitInbound({
+      messageId: "bili-no-asr-1",
+      text: "https://b23.tv/noAsrCfg 没开 ASR 先用标题评论摘要"
+    });
+    await clock.advanceByAsync(30_000);
+    await runtime.whenIdle();
+
+    expect(externalTools.extractedAudioUrls).toHaveLength(0);
+
+    await channel.emitInbound({ messageId: "bili-no-asr-pull", text: "看看" });
+    await runtime.whenIdle();
+
+    expect(channel.sentForwardDigests).toHaveLength(1);
+    const entry = channel.sentForwardDigests[0].payload.entries[0];
+    expect(entry.extractionQuality).toBe("limited");
+    expect(entry.extractionError).toContain("未配置云端语音转写 (ASR)");
+    expect(entry.rawAnnotations).toContain("https://b23.tv/noAsrCfg 没开 ASR 先用标题评论摘要");
 
     await runtime.stop();
   });

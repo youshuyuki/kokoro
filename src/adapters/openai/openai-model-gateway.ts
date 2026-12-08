@@ -365,10 +365,17 @@ const RESEARCH_TOOLS: OpenAIToolDefinition[] = [
 export class OpenAIModelGateway implements ModelGateway {
   private readonly config: OpenAIModelGatewayConfig;
   private readonly fetchImpl: typeof globalThis.fetch;
+  readonly transcribeAudio?: (
+    input: TranscribeAudioInput
+  ) => Promise<ModelResponse<TranscribeAudioResult>>;
 
   constructor(config: OpenAIModelGatewayConfig) {
     this.config = config;
     this.fetchImpl = config.fetch ?? globalThis.fetch;
+    if (config.asr) {
+      const asrEndpoint = config.asr;
+      this.transcribeAudio = (input) => this.executeTranscribeAudio(asrEndpoint, input);
+    }
   }
 
   async completeJson<T>(
@@ -1087,13 +1094,10 @@ export class OpenAIModelGateway implements ModelGateway {
     });
   }
 
-  async transcribeAudio(
+  private async executeTranscribeAudio(
+    endpoint: OpenAIEndpointConfig,
     input: TranscribeAudioInput
   ): Promise<ModelResponse<TranscribeAudioResult>> {
-    const endpoint = this.config.asr ?? {
-      ...this.config.main,
-      model: "whisper-1"
-    };
     const model = input.model ?? endpoint.model;
     const url = resolveAudioTranscriptionsUrl(endpoint.baseUrl);
 

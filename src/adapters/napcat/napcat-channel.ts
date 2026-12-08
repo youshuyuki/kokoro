@@ -251,8 +251,17 @@ export class NapCatChannel implements ChannelPort {
     const params = buildGetFriendMsgHistoryParams(conversationId, {
       count: options?.count ?? this.historyCount
     });
-    const data = await this.callAction("get_friend_msg_history", params);
-    return parseOneBotFriendHistoryResponse(data, this.channelId, conversationId);
+    try {
+      const data = await this.callAction("get_friend_msg_history", params);
+      return parseOneBotFriendHistoryResponse(data, this.channelId, conversationId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // NapCat 4.x throws retcode 1200 ("消息0不存在") when a DM conversation has 0 historical messages.
+      if (/\(1200\).*消息0不存在/.test(message)) {
+        return [];
+      }
+      throw error;
+    }
   }
 
   async fetchForwardMessages(
