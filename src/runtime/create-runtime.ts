@@ -5,12 +5,14 @@ import type {
   AttentionGateLogRecord,
   ChannelInboundMessage,
   ChannelTarget,
+  DailyTokenSpendSummary,
   KokoroRuntime,
   KokoroRuntimeOptions,
   TaskKind,
   TaskOutcomeInput,
   TaskRecord,
-  TaskStatus
+  TaskStatus,
+  TaskStepRecord
 } from "../domain/types.js";
 import type { ChannelPort } from "../ports/channel.js";
 import type { Clock } from "../ports/clock.js";
@@ -27,7 +29,9 @@ import { CaptureDigestor } from "../pipeline/capture-digestor.js";
 import { InboundAggregator } from "../pipeline/inbound-aggregator.js";
 import { IntentRouter } from "../pipeline/intent-router.js";
 import { ReminderService } from "../tasks/reminder-service.js";
-import { resolveTimezoneOffsetMinutes } from "../time/local-time.js";
+import { ResearchRunner } from "../tasks/research-runner.js";
+import { SoftIntentService } from "../tasks/soft-intent-service.js";
+import { resolveTimezoneOffsetMinutes, toLocalTimeParts } from "../time/local-time.js";
 import { WorkspaceDatabase } from "../workspace/database.js";
 import { KnowledgeIndex } from "../workspace/knowledge-index.js";
 import { MarkdownArchive } from "../workspace/markdown-archive.js";
@@ -94,6 +98,33 @@ export function createKokoroRuntime(
   const debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
   if (!Number.isFinite(debounceMs) || debounceMs < 0) {
     throw new RangeError(`Invalid debounceMs: ${debounceMs}`);
+  }
+  if (
+    options.researchMaxSteps !== undefined &&
+    (!Number.isFinite(options.researchMaxSteps) || options.researchMaxSteps < 1)
+  ) {
+    throw new RangeError(`Invalid researchMaxSteps: ${options.researchMaxSteps}`);
+  }
+  if (
+    options.researchRepeatFailureLimit !== undefined &&
+    (!Number.isFinite(options.researchRepeatFailureLimit) ||
+      options.researchRepeatFailureLimit < 1)
+  ) {
+    throw new RangeError(
+      `Invalid researchRepeatFailureLimit: ${options.researchRepeatFailureLimit}`
+    );
+  }
+  if (
+    options.dailyTokenBudget !== undefined &&
+    (!Number.isFinite(options.dailyTokenBudget) || options.dailyTokenBudget < 0)
+  ) {
+    throw new RangeError(`Invalid dailyTokenBudget: ${options.dailyTokenBudget}`);
+  }
+  if (
+    options.softIntentDecayMs !== undefined &&
+    (!Number.isFinite(options.softIntentDecayMs) || options.softIntentDecayMs < 0)
+  ) {
+    throw new RangeError(`Invalid softIntentDecayMs: ${options.softIntentDecayMs}`);
   }
   const ownerSet = new Set(options.ownerIds);
   const timezoneOffsetMinutes = resolveTimezoneOffsetMinutes(
@@ -169,12 +200,36 @@ export function createKokoroRuntime(
     trackTask
   });
 
+  const softIntentService = new SoftIntentService({
+    db,
+    clock: ports.clock,
+    decayMs: options.softIntentDecayMs
+  });
+
+  const researchRunner = new ResearchRunner({
+    db,
+    archive,
+    profileStore,
+    attentionGate,
+    channel: ports.channel,
+    modelGateway: ports.modelGateway,
+    externalTools: ports.externalTools,
+    clock: ports.clock,
+    timezoneOffsetMinutes,
+    maxSteps: options.researchMaxSteps,
+    repeatFailureLimit: options.researchRepeatFailureLimit,
+    dailyTokenBudget: options.dailyTokenBudget,
+    trackTask,
+    isStopped: () => stopped
+  });
+
   const directiveHandler = new DirectiveHandler({
     db,
     archive,
     profileStore,
     knowledgeIndex,
     captureDigestor: digestor,
+    researchRunner,
     channel: ports.channel,
     modelGateway: ports.modelGateway,
     clock: ports.clock,
@@ -411,6 +466,16 @@ export function createKokoroRuntime(
       return;
     }
 
+    if (action.kind === "soft_intent") {
+      db.recordInboundMessage(message, "soft_intent", nowMs);
+      softIntentService.recordSoftIntent(
+        message,
+        action.topic,
+        toReplyTarget(message)
+      );
+      return;
+    }
+
     db.recordInboundMessage(message, "pending", nowMs);
     aggregator.enqueue(message);
   }
@@ -439,6 +504,7 @@ export function createKokoroRuntime(
       );
       starting = false;
       reminderService.restorePendingReminders();
+      softIntentService.restoreAndSweepSoftIntents();
 
       if (!connectedHookFiredDuringStart) {
         await scheduleOfflineCatchUp();
@@ -494,6 +560,17 @@ export function createKokoroRuntime(
       return db.listTasks(filter);
     },
 
+    listTaskSteps(taskId: string): TaskStepRecord[] {
+      return db.listTaskSteps(taskId);
+    },
+
+    getDailyTokenSpend(dayKey?: string): DailyTokenSpendSummary {
+      const resolvedDayKey =
+        dayKey?.trim() ||
+        toLocalTimeParts(ports.clock.now().getTime(), timezoneOffsetMinutes).dayKey;
+      return db.getDailyTokenSpend(resolvedDayKey, timezoneOffsetMinutes);
+    },
+
     async stop(): Promise<void> {
       if (stopped) {
         return;
@@ -501,6 +578,7 @@ export function createKokoroRuntime(
       stopped = true;
       aggregator.dispose();
       reminderService.dispose();
+      softIntentService.dispose();
       attentionGate.markStopped();
       digestor.markStopped();
       await ports.channel.stop();
