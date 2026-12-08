@@ -565,6 +565,9 @@ export class CaptureDigestor {
     const visualFindings: string[] = [];
     let extractionAttempted = false;
     let failureReason: string | undefined;
+    const contextText = [capture.title, capture.summary, ...capture.rawAnnotations]
+      .filter(Boolean)
+      .join("\n");
 
     if (candidateLinks.length > 0 && this.externalTools.extractBilibiliKeyframes) {
       extractionAttempted = true;
@@ -591,51 +594,26 @@ export class CaptureDigestor {
 
     if (frames.length > 0) {
       if (this.modelGateway.analyzeImage) {
-        const contextText = [
-          capture.title,
-          capture.summary,
-          ...capture.rawAnnotations
-        ]
-          .filter(Boolean)
-          .join("\n");
         for (const frame of frames.slice(0, 8)) {
-          try {
-            const analysis = await this.modelGateway.analyzeImage({
-              captureId: capture.id,
-              imageUrl: frame.url,
-              filePath: frame.filePath,
-              dataUrl: frame.dataUrl,
-              base64: frame.base64,
-              mimeType: frame.mimeType,
-              prompt: instruction,
-              contextText,
-              annotations: capture.rawAnnotations,
-              timestampSeconds: frame.timestampSeconds
-            });
-            if (this.isStopped) {
-              return undefined;
-            }
-            this.db.recordUsage(
-              "analyzeImage",
-              analysis.usage,
-              this.clock.now().getTime()
-            );
-            const tsPrefix =
-              frame.timestampSeconds !== undefined
-                ? `[${formatSecondsLabel(frame.timestampSeconds)}] `
-                : "";
-            const parts = [
-              analysis.data.description,
-              ...(analysis.data.keyDetails ?? []),
-              analysis.data.extractedText
-                ? `画面文字：${analysis.data.extractedText}`
-                : ""
-            ].filter(Boolean);
-            if (parts.length > 0) {
-              visualFindings.push(`${tsPrefix}${parts.join("；")}`);
-            }
-          } catch (err) {
-            failureReason = err instanceof Error ? err.message : String(err);
+          const analyzed = await this.analyzeVisualTarget({
+            captureId: capture.id,
+            imageUrl: frame.url,
+            filePath: frame.filePath,
+            dataUrl: frame.dataUrl,
+            base64: frame.base64,
+            mimeType: frame.mimeType,
+            prompt: instruction,
+            contextText,
+            annotations: capture.rawAnnotations,
+            timestampSeconds: frame.timestampSeconds
+          });
+          if (this.isStopped) {
+            return undefined;
+          }
+          if (analyzed.finding) {
+            visualFindings.push(analyzed.finding);
+          } else if (analyzed.errorReason) {
+            failureReason = analyzed.errorReason;
           }
         }
       }
@@ -656,36 +634,20 @@ export class CaptureDigestor {
     if (imageSources.length > 0 && this.modelGateway.analyzeImage) {
       extractionAttempted = true;
       for (const img of imageSources.slice(0, 6)) {
-        try {
-          const analysis = await this.modelGateway.analyzeImage({
-            captureId: capture.id,
-            imageUrl: img.url,
-            prompt: instruction,
-            contextText: [capture.title, capture.summary, ...capture.rawAnnotations]
-              .filter(Boolean)
-              .join("\n"),
-            annotations: capture.rawAnnotations
-          });
-          if (this.isStopped) {
-            return undefined;
-          }
-          this.db.recordUsage(
-            "analyzeImage",
-            analysis.usage,
-            this.clock.now().getTime()
-          );
-          const parts = [
-            analysis.data.description,
-            ...(analysis.data.keyDetails ?? []),
-            analysis.data.extractedText
-              ? `画面文字：${analysis.data.extractedText}`
-              : ""
-          ].filter(Boolean);
-          if (parts.length > 0) {
-            visualFindings.push(parts.join("；"));
-          }
-        } catch (err) {
-          failureReason = err instanceof Error ? err.message : String(err);
+        const analyzed = await this.analyzeVisualTarget({
+          captureId: capture.id,
+          imageUrl: img.url,
+          prompt: instruction,
+          contextText,
+          annotations: capture.rawAnnotations
+        });
+        if (this.isStopped) {
+          return undefined;
+        }
+        if (analyzed.finding) {
+          visualFindings.push(analyzed.finding);
+        } else if (analyzed.errorReason) {
+          failureReason = analyzed.errorReason;
         }
       }
     }
@@ -817,6 +779,52 @@ export class CaptureDigestor {
       capture: updated,
       visualFindings
     };
+  }
+
+  private async analyzeVisualTarget(input: {
+    captureId: string;
+    imageUrl?: string;
+    filePath?: string;
+    dataUrl?: string;
+    base64?: string;
+    mimeType?: string;
+    prompt?: string;
+    contextText?: string;
+    annotations?: string[];
+    timestampSeconds?: number;
+  }): Promise<{ finding?: string; errorReason?: string }> {
+    if (!this.modelGateway.analyzeImage) {
+      return {};
+    }
+    try {
+      const analysis = await this.modelGateway.analyzeImage(input);
+      if (this.isStopped) {
+        return {};
+      }
+      this.db.recordUsage(
+        "analyzeImage",
+        analysis.usage,
+        this.clock.now().getTime()
+      );
+      const tsPrefix =
+        input.timestampSeconds !== undefined
+          ? `[${formatSecondsLabel(input.timestampSeconds)}] `
+          : "";
+      const parts = [
+        analysis.data.description,
+        ...(analysis.data.keyDetails ?? []),
+        analysis.data.extractedText
+          ? `画面文字：${analysis.data.extractedText}`
+          : ""
+      ].filter(Boolean);
+      return parts.length > 0
+        ? { finding: `${tsPrefix}${parts.join("；")}` }
+        : {};
+    } catch (err) {
+      return {
+        errorReason: err instanceof Error ? err.message : String(err)
+      };
+    }
   }
 
   private async maybeApplyCautiousProfileUpdates(

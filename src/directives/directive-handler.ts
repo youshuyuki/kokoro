@@ -491,34 +491,47 @@ export class DirectiveHandler {
     const transcript =
       capture?.extractMetadata?.transcript ??
       capture?.extractMetadata?.subtitles ??
-      capture?.extractMetadata?.asrTranscript;
+      capture?.extractMetadata?.asrTranscript ??
+      capture?.extractMetadata?.forwardTranscript;
     if (transcript) {
       extractedSnippets.push(transcript);
     }
+    if (capture?.extractMetadata?.chapters && capture.extractMetadata.chapters.length > 0) {
+      extractedSnippets.push(capture.extractMetadata.chapters[0].title);
+    }
 
     const archiveHints = [detailBlock];
-    const response = await this.modelGateway.replyDirective({
-      text: directiveText,
-      channelId: sourceMessage.channelId,
-      conversationId: sourceMessage.conversationId,
-      recentDigestEntries: snapshot.entries,
-      targetDigestEntry: entry,
-      targetCapture: capture
-        ? { ...capture, markdownContent }
-        : undefined,
-      archiveHints,
-      profileContext
-    });
-    if (this.isStopped()) {
+    let replyText = "";
+    try {
+      const response = await this.modelGateway.replyDirective({
+        text: directiveText,
+        channelId: sourceMessage.channelId,
+        conversationId: sourceMessage.conversationId,
+        recentDigestEntries: snapshot.entries,
+        targetDigestEntry: entry,
+        targetCapture: capture
+          ? { ...capture, markdownContent }
+          : undefined,
+        archiveHints,
+        profileContext
+      });
+      if (this.isStopped()) {
+        return;
+      }
+      this.db.recordUsage(
+        "replyDirective",
+        response.usage,
+        this.clock.now().getTime()
+      );
+      replyText = response.data.replyText;
+    } catch {
+      if (this.isStopped()) {
+        return;
+      }
+      await this.channel.sendText(target, detailBlock);
       return;
     }
-    this.db.recordUsage(
-      "replyDirective",
-      response.usage,
-      this.clock.now().getTime()
-    );
 
-    let replyText = response.data.replyText;
     const needsDetailBlock =
       !responseHasProvenance(
         replyText,
