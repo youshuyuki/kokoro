@@ -1,0 +1,78 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import {
+  createLiveKokoroRuntime,
+  loadKokoroLiveConfig
+} from "../../src/cli/main.js";
+import type { KokoroRuntime } from "../../src/domain/types.js";
+
+describe("CLI live bootstrap configuration", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn();
+    }
+  });
+
+  test("parses NapCat and tiered OpenAI env config and builds a live runtime without binding sockets", async () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "kokoro-cli-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+
+    const env = {
+      KOKORO_OWNER_IDS: "987654321, 11223344",
+      KOKORO_DATA_DIR: dataDir,
+      KOKORO_DEBOUNCE_MS: "60000",
+      ONEBOT_WS_URL: "ws://127.0.0.1:3999",
+      ONEBOT_ACCESS_TOKEN: "ws-secret",
+      ONEBOT_SELF_ID: "123456789",
+      KOKORO_ROUTER_BASE_URL: "https://router.example.com/v1",
+      KOKORO_ROUTER_API_KEY: "router-key",
+      KOKORO_ROUTER_MODEL: "gpt-4o-mini",
+      KOKORO_MAIN_BASE_URL: "https://main.example.com",
+      KOKORO_MAIN_API_KEY: "main-key",
+      KOKORO_MAIN_MODEL: "gpt-4o"
+    };
+
+    const config = loadKokoroLiveConfig(env);
+    expect(config).toEqual({
+      ownerIds: ["987654321", "11223344"],
+      dataDir,
+      sqlitePath: undefined,
+      workspaceDir: undefined,
+      debounceMs: 60_000,
+      napcat: {
+        wsUrl: "ws://127.0.0.1:3999",
+        accessToken: "ws-secret",
+        selfId: "123456789",
+        channelId: "qq-napcat"
+      },
+      openai: {
+        router: {
+          baseUrl: "https://router.example.com/v1",
+          apiKey: "router-key",
+          model: "gpt-4o-mini"
+        },
+        main: {
+          baseUrl: "https://main.example.com",
+          apiKey: "main-key",
+          model: "gpt-4o"
+        }
+      }
+    });
+
+    const runtime: KokoroRuntime = createLiveKokoroRuntime(env);
+    cleanups.push(() => runtime.stop());
+    expect(typeof runtime.start).toBe("function");
+    expect(typeof runtime.stop).toBe("function");
+    expect(typeof runtime.whenIdle).toBe("function");
+
+    expect(() =>
+      loadKokoroLiveConfig({
+        ONEBOT_WS_URL: "ws://127.0.0.1:3001"
+      })
+    ).toThrow(/KOKORO_OWNER_IDS/);
+  });
+});
