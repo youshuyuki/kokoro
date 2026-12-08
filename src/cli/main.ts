@@ -7,7 +7,7 @@ import {
 } from "../adapters/openai/openai-model-gateway.js";
 import type { YtdlpToolsOptions } from "../adapters/bilibili/ytdlp-tools.js";
 import { createDefaultExternalTools } from "../adapters/web/http-web-fetcher.js";
-import type { KokoroRuntime } from "../domain/types.js";
+import type { KokoroRuntime, WebConsoleOptions } from "../domain/types.js";
 import { systemClock } from "../ports/clock.js";
 import { createKokoroRuntime } from "../runtime/create-runtime.js";
 
@@ -23,6 +23,7 @@ export interface KokoroLiveConfig {
     YtdlpToolsOptions,
     "ytdlpPath" | "ffmpegPath" | "cookiesFile" | "timeoutMs"
   >;
+  web?: WebConsoleOptions;
 }
 
 function readOptionalEnv(
@@ -71,6 +72,55 @@ function resolveRequiredApiKey(
   return key;
 }
 
+function parseWebBoolean(raw: string | undefined): boolean | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "false" || normalized === "0" || normalized === "no") {
+    return false;
+  }
+  throw new RangeError(`Invalid KOKORO_WEB_ENABLED: ${raw}`);
+}
+
+function parseWebPort(raw: string | undefined): number | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new RangeError(`Invalid KOKORO_WEB_PORT: ${raw}`);
+  }
+  const port = Number.parseInt(raw, 10);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new RangeError(`Invalid KOKORO_WEB_PORT: ${raw}`);
+  }
+  return port;
+}
+
+function parseWebConfig(env: NodeJS.ProcessEnv): WebConsoleOptions | undefined {
+  const rawEnabled = readOptionalEnv(env, "KOKORO_WEB_ENABLED");
+  const rawHost = readOptionalEnv(env, "KOKORO_WEB_HOST");
+  const rawPort = readOptionalEnv(env, "KOKORO_WEB_PORT");
+
+  if (!rawEnabled && !rawHost && !rawPort) {
+    return undefined;
+  }
+
+  const parsedEnabled = parseWebBoolean(rawEnabled);
+  const port = parseWebPort(rawPort) ?? 3210;
+  const host = rawHost ?? "127.0.0.1";
+  const enabled = parsedEnabled ?? rawPort !== undefined;
+
+  return {
+    enabled,
+    host,
+    port
+  };
+}
+
 export function loadKokoroLiveConfig(
   env: NodeJS.ProcessEnv = process.env
 ): KokoroLiveConfig {
@@ -80,6 +130,7 @@ export function loadKokoroLiveConfig(
   const sqlitePath = readOptionalEnv(env, "KOKORO_SQLITE_PATH");
   const workspaceDir = readOptionalEnv(env, "KOKORO_WORKSPACE_DIR");
   const debounceMs = parseDebounceMs(readOptionalEnv(env, "KOKORO_DEBOUNCE_MS"));
+  const web = parseWebConfig(env);
 
   const sharedBaseUrl =
     readOptionalEnv(env, "OPENAI_BASE_URL") ?? "https://api.openai.com/v1";
@@ -145,7 +196,8 @@ export function loadKokoroLiveConfig(
       },
       ...(asrConfig ? { asr: asrConfig } : {})
     },
-    ...(ytdlpConfig ? { ytdlp: ytdlpConfig } : {})
+    ...(ytdlpConfig ? { ytdlp: ytdlpConfig } : {}),
+    ...(web ? { web } : {})
   };
 }
 
@@ -169,7 +221,8 @@ export function createLiveKokoroRuntimeFromConfig(
       dataDir: config.dataDir,
       sqlitePath: config.sqlitePath,
       workspaceDir: config.workspaceDir,
-      debounceMs: config.debounceMs
+      debounceMs: config.debounceMs,
+      ...(config.web ? { web: config.web } : {})
     }
   );
 }
@@ -194,8 +247,10 @@ export async function runCli(
   const config = loadKokoroLiveConfig(env);
   const runtime = createLiveKokoroRuntimeFromConfig(config);
   await runtime.start();
+  const webAddress = runtime.getWebAddress();
+  const webSuffix = webAddress ? ` Web console at ${webAddress.url}.` : "";
   console.log(
-    `${formatStartupBanner()} Connected NapCat (${config.napcat.wsUrl}) for owners [${config.ownerIds.join(", ")}].`
+    `${formatStartupBanner()} Connected NapCat (${config.napcat.wsUrl}) for owners [${config.ownerIds.join(", ")}].${webSuffix}`
   );
 
   const shutdown = async () => {

@@ -1,3 +1,4 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ContentExtractor } from "../extractors/registry.js";
 
 export type ConversationType = "private" | "group" | (string & {});
@@ -301,6 +302,18 @@ export interface DailyTokenSpendSummary {
   byTier: Record<string, TokenSpendTotals>;
 }
 
+export interface WebConsoleOptions {
+  enabled?: boolean;
+  host?: string;
+  port?: number;
+}
+
+export interface WebServerAddress {
+  host: string;
+  port: number;
+  url: string;
+}
+
 export interface KokoroRuntimeOptions {
   ownerIds: string[];
   dataDir?: string;
@@ -315,6 +328,7 @@ export interface KokoroRuntimeOptions {
   softIntentDecayMs?: number;
   customExtractors?: ContentExtractor[];
   maxForwardDepth?: number;
+  web?: WebConsoleOptions;
 }
 
 export interface KokoroRuntime {
@@ -330,4 +344,7 @@ export interface KokoroRuntime {
   }): TaskRecord[];
   listTaskSteps(taskId: string): TaskStepRecord[];
   getDailyTokenSpend(dayKey?: string): DailyTokenSpendSummary;
+  getWebAddress(): WebServerAddress | undefined;
+  startWebServer(options?: Omit<WebConsoleOptions, "enabled">): Promise<WebServerAddress>;
+  handleWebRequest(req: IncomingMessage, res: ServerResponse): Promise<void>;
 }

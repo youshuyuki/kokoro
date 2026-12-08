@@ -1,3 +1,4 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { AttentionGate } from "../attention/attention-gate.js";
 import type {
@@ -12,7 +13,9 @@ import type {
   TaskOutcomeInput,
   TaskRecord,
   TaskStatus,
-  TaskStepRecord
+  TaskStepRecord,
+  WebConsoleOptions,
+  WebServerAddress
 } from "../domain/types.js";
 import type { ChannelPort } from "../ports/channel.js";
 import type { Clock } from "../ports/clock.js";
@@ -36,6 +39,7 @@ import { WorkspaceDatabase } from "../workspace/database.js";
 import { KnowledgeIndex } from "../workspace/knowledge-index.js";
 import { MarkdownArchive } from "../workspace/markdown-archive.js";
 import { ProfileStore } from "../workspace/profile-store.js";
+import { KokoroWebServer } from "../web/api-server.js";
 
 export interface KokoroRuntimePorts {
   channel: ChannelPort;
@@ -126,6 +130,14 @@ export function createKokoroRuntime(
   ) {
     throw new RangeError(`Invalid softIntentDecayMs: ${options.softIntentDecayMs}`);
   }
+  if (
+    options.web?.port !== undefined &&
+    (!Number.isInteger(options.web.port) ||
+      options.web.port < 0 ||
+      options.web.port > 65535)
+  ) {
+    throw new RangeError(`Invalid web.port: ${options.web.port}`);
+  }
   const ownerSet = new Set(options.ownerIds);
   const timezoneOffsetMinutes = resolveTimezoneOffsetMinutes(
     ports.clock,
@@ -172,6 +184,14 @@ export function createKokoroRuntime(
     profileStore,
     channel: ports.channel,
     modelGateway: ports.modelGateway,
+    clock: ports.clock,
+    timezoneOffsetMinutes
+  });
+  const webServer = new KokoroWebServer({
+    db,
+    archive,
+    profileStore,
+    knowledgeIndex,
     clock: ports.clock,
     timezoneOffsetMinutes
   });
@@ -520,6 +540,13 @@ export function createKokoroRuntime(
             })
         );
       }
+
+      if (options.web?.enabled) {
+        await webServer.start({
+          host: options.web.host,
+          port: options.web.port
+        });
+      }
     },
 
     async whenIdle(): Promise<void> {
@@ -571,6 +598,26 @@ export function createKokoroRuntime(
       return db.getDailyTokenSpend(resolvedDayKey, timezoneOffsetMinutes);
     },
 
+    getWebAddress(): WebServerAddress | undefined {
+      return webServer.getAddress();
+    },
+
+    startWebServer(
+      overrideOptions?: Omit<WebConsoleOptions, "enabled">
+    ): Promise<WebServerAddress> {
+      if (stopped) {
+        return Promise.reject(new Error("KokoroRuntime has been stopped"));
+      }
+      return webServer.start({
+        host: overrideOptions?.host ?? options.web?.host,
+        port: overrideOptions?.port ?? options.web?.port
+      });
+    },
+
+    handleWebRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+      return webServer.handleRequest(req, res);
+    },
+
     async stop(): Promise<void> {
       if (stopped) {
         return;
@@ -581,6 +628,7 @@ export function createKokoroRuntime(
       softIntentService.dispose();
       attentionGate.markStopped();
       digestor.markStopped();
+      await webServer.stop();
       await ports.channel.stop();
       while (activeTasks.size > 0) {
         await Promise.all([...activeTasks]);

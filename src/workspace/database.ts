@@ -1349,6 +1349,50 @@ export class WorkspaceDatabase {
     }));
   }
 
+  listAllCaptures(limit = 200): CaptureRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM captures
+         ORDER BY created_at_ms DESC, created_seq DESC
+         LIMIT ?`
+      )
+      .all(limit) as unknown as CaptureRow[];
+    return rows.map((row) => this.mapCaptureRow(row));
+  }
+
+  getCapturePipelineCounts(): {
+    total: number;
+    pending: number;
+    digesting: number;
+    completed: number;
+    limited: number;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN digestion_status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+           COALESCE(SUM(CASE WHEN digestion_status = 'digesting' THEN 1 ELSE 0 END), 0) AS digesting,
+           COALESCE(SUM(CASE WHEN digestion_status = 'completed' THEN 1 ELSE 0 END), 0) AS completed,
+           COALESCE(SUM(CASE WHEN extraction_quality = 'limited' THEN 1 ELSE 0 END), 0) AS limited
+         FROM captures`
+      )
+      .get() as {
+      total: number;
+      pending: number;
+      digesting: number;
+      completed: number;
+      limited: number;
+    };
+    return {
+      total: Number(row.total ?? 0),
+      pending: Number(row.pending ?? 0),
+      digesting: Number(row.digesting ?? 0),
+      completed: Number(row.completed ?? 0),
+      limited: Number(row.limited ?? 0)
+    };
+  }
+
   listCompletedCaptures(limit = 500): CaptureRecord[] {
     const rows = this.db
       .prepare(

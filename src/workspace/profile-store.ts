@@ -447,6 +447,105 @@ function parseProfileDocument(markdown: string): ParsedProfileDocument {
   };
 }
 
+export class ProfileValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProfileValidationError";
+  }
+}
+
+export function validateProfileMarkdown(markdown: string): OwnerProfile {
+  if (typeof markdown !== "string" || markdown.trim().length === 0) {
+    throw new ProfileValidationError("PROFILE.md 内容不能为空");
+  }
+  if (markdown.includes("\0")) {
+    throw new ProfileValidationError("PROFILE.md 不能包含空字符");
+  }
+  if (Buffer.byteLength(markdown, "utf8") > 256 * 1024) {
+    throw new ProfileValidationError("PROFILE.md 内容超过 256KB 限制");
+  }
+
+  const sectionLines: Record<SectionKey, string[]> = {
+    interests: [],
+    activeProjects: [],
+    summaryStylePreferences: [],
+    quietHours: [],
+    dailyInterruptBudget: [],
+    changeLog: []
+  };
+  let recognizedCount = 0;
+  let currentSection: SectionKey | undefined;
+
+  for (const line of markdown.split(/\r?\n/)) {
+    const headingMatch = line.match(/^##\s+(.+)$/);
+    if (headingMatch) {
+      currentSection = identifySection(headingMatch[1]);
+      if (currentSection) {
+        recognizedCount += 1;
+      }
+      continue;
+    }
+    if (currentSection) {
+      sectionLines[currentSection].push(line);
+    }
+  }
+
+  if (recognizedCount === 0) {
+    throw new ProfileValidationError(
+      "PROFILE.md 至少需要包含一个有效画像分节（如 ## 关注领域、## 免打扰时段 等）"
+    );
+  }
+
+  const nonEmptyQuietLines = sectionLines.quietHours
+    .map((line) => stripListPrefix(line))
+    .filter((line) => line.length > 0 && !isPlaceholderLine(line));
+  if (nonEmptyQuietLines.length > 0) {
+    let validQuietFound = false;
+    for (const cleaned of nonEmptyQuietLines) {
+      const match = cleaned.match(/^(\d{1,2}:\d{2})\s*[-–~至到]\s*(\d{1,2}:\d{2})$/);
+      if (match) {
+        const start = padTime(match[1]);
+        const end = padTime(match[2]);
+        if (isValidHhMm(start) && isValidHhMm(end)) {
+          validQuietFound = true;
+          break;
+        }
+      }
+    }
+    if (!validQuietFound) {
+      throw new ProfileValidationError(
+        "免打扰时段格式无效，应为 HH:MM-HH:MM（例如 23:00-08:30）"
+      );
+    }
+  }
+
+  const nonEmptyBudgetLines = sectionLines.dailyInterruptBudget
+    .map((line) => stripListPrefix(line))
+    .filter((line) => line.length > 0 && !isPlaceholderLine(line));
+  if (nonEmptyBudgetLines.length > 0) {
+    let validBudgetFound = false;
+    for (const cleaned of nonEmptyBudgetLines) {
+      const match = cleaned.match(
+        /^(\d+)(?:\s*(?:次(?:\/[日天])?|times?(?:\/day)?))?$/i
+      );
+      if (match) {
+        const parsed = Number.parseInt(match[1], 10);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          validBudgetFound = true;
+          break;
+        }
+      }
+    }
+    if (!validBudgetFound) {
+      throw new ProfileValidationError(
+        "每日自主打扰上限格式无效，应为非负整数（例如 2 次/日）"
+      );
+    }
+  }
+
+  return parseProfileDocument(markdown).profile;
+}
+
 export function parseProfileMarkdown(markdown: string): OwnerProfile {
   return parseProfileDocument(markdown).profile;
 }
@@ -495,6 +594,41 @@ export class ProfileStore {
 
   load(): OwnerProfile {
     return this.loadDocument().profile;
+  }
+
+  readRawMarkdown(): string {
+    if (!existsSync(this.filePath)) {
+      this.ensureInitialized();
+    }
+    return readFileSync(this.filePath, "utf8");
+  }
+
+  readMarkdownAndProfile(): {
+    filePath: string;
+    markdown: string;
+    profile: OwnerProfile;
+  } {
+    const markdown = this.readRawMarkdown();
+    return {
+      filePath: this.filePath,
+      markdown,
+      profile: parseProfileMarkdown(markdown)
+    };
+  }
+
+  writeRawMarkdown(markdown: string): {
+    filePath: string;
+    markdown: string;
+    profile: OwnerProfile;
+  } {
+    const profile = validateProfileMarkdown(markdown);
+    mkdirSync(path.dirname(this.filePath), { recursive: true });
+    writeFileSync(this.filePath, markdown, "utf8");
+    return {
+      filePath: this.filePath,
+      markdown,
+      profile
+    };
   }
 
   private loadDocument(): ParsedProfileDocument {

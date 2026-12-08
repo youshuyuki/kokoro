@@ -76,6 +76,57 @@ describe("CLI live bootstrap configuration", () => {
     ).toThrow(/KOKORO_OWNER_IDS/);
   });
 
+  test("parses optional KOKORO_WEB_ENABLED, KOKORO_WEB_HOST, and KOKORO_WEB_PORT env configuration", () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "kokoro-cli-web-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+
+    const baseEnv = {
+      KOKORO_OWNER_IDS: "987654321",
+      KOKORO_DATA_DIR: dataDir,
+      OPENAI_API_KEY: "test-key"
+    };
+
+    const enabledByPort = loadKokoroLiveConfig({
+      ...baseEnv,
+      KOKORO_WEB_PORT: "0"
+    });
+    expect(enabledByPort.web).toEqual({
+      enabled: true,
+      host: "127.0.0.1",
+      port: 0
+    });
+
+    const explicitConfig = loadKokoroLiveConfig({
+      ...baseEnv,
+      KOKORO_WEB_ENABLED: "true",
+      KOKORO_WEB_HOST: "127.0.0.1",
+      KOKORO_WEB_PORT: "3210"
+    });
+    expect(explicitConfig.web).toEqual({
+      enabled: true,
+      host: "127.0.0.1",
+      port: 3210
+    });
+
+    const disabledConfig = loadKokoroLiveConfig({
+      ...baseEnv,
+      KOKORO_WEB_ENABLED: "false",
+      KOKORO_WEB_PORT: "3210"
+    });
+    expect(disabledConfig.web).toEqual({
+      enabled: false,
+      host: "127.0.0.1",
+      port: 3210
+    });
+
+    expect(() =>
+      loadKokoroLiveConfig({
+        ...baseEnv,
+        KOKORO_WEB_PORT: "invalid"
+      })
+    ).toThrow(/KOKORO_WEB_PORT/);
+  });
+
   test("parses optional ASR endpoint and yt-dlp / Bilibili cookies env configuration", () => {
     const dataDir = mkdtempSync(path.join(tmpdir(), "kokoro-cli-asr-"));
     cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
