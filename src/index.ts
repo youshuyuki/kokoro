@@ -1,3 +1,4 @@
+export * from "./attention/attention-gate.js";
 export * from "./domain/types.js";
 export * from "./ports/channel.js";
 export * from "./ports/clock.js";

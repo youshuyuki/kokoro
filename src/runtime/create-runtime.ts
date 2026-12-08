@@ -1,9 +1,16 @@
 import path from "node:path";
+import { AttentionGate } from "../attention/attention-gate.js";
 import type {
+  AttentionGateDecision,
+  AttentionGateLogRecord,
   ChannelInboundMessage,
   ChannelTarget,
   KokoroRuntime,
-  KokoroRuntimeOptions
+  KokoroRuntimeOptions,
+  TaskKind,
+  TaskOutcomeInput,
+  TaskRecord,
+  TaskStatus
 } from "../domain/types.js";
 import type { ChannelPort } from "../ports/channel.js";
 import type { Clock } from "../ports/clock.js";
@@ -13,6 +20,8 @@ import { DigestService } from "../digest/digest-service.js";
 import { CaptureDigestor } from "../pipeline/capture-digestor.js";
 import { InboundAggregator } from "../pipeline/inbound-aggregator.js";
 import { IntentRouter } from "../pipeline/intent-router.js";
+import { ReminderService } from "../tasks/reminder-service.js";
+import { resolveTimezoneOffsetMinutes } from "../time/local-time.js";
 import { WorkspaceDatabase } from "../workspace/database.js";
 import { KnowledgeIndex } from "../workspace/knowledge-index.js";
 import { MarkdownArchive } from "../workspace/markdown-archive.js";
@@ -84,6 +93,10 @@ export function createKokoroRuntime(
     throw new RangeError(`Invalid debounceMs: ${debounceMs}`);
   }
   const ownerSet = new Set(options.ownerIds);
+  const timezoneOffsetMinutes = resolveTimezoneOffsetMinutes(
+    ports.clock,
+    options.timezoneOffsetMinutes
+  );
 
   const db = new WorkspaceDatabase(sqlitePath);
   const archive = new MarkdownArchive(workspaceDir);
@@ -93,7 +106,8 @@ export function createKokoroRuntime(
     modelGateway: ports.modelGateway,
     db,
     clock: ports.clock,
-    directiveConfidenceThreshold: options.directiveConfidenceThreshold
+    directiveConfidenceThreshold: options.directiveConfidenceThreshold,
+    timezoneOffsetMinutes
   });
   const digestor = new CaptureDigestor({
     db,
@@ -109,10 +123,35 @@ export function createKokoroRuntime(
     channel: ports.channel,
     clock: ports.clock
   });
+  const attentionGate = new AttentionGate({
+    db,
+    profileStore,
+    channel: ports.channel,
+    modelGateway: ports.modelGateway,
+    clock: ports.clock,
+    timezoneOffsetMinutes
+  });
 
   const activeTasks = new Set<Promise<void>>();
   let started = false;
   let stopped = false;
+
+  function trackTask(promise: Promise<void>): Promise<void> {
+    const tracked = promise.finally(() => {
+      activeTasks.delete(tracked);
+    });
+    activeTasks.add(tracked);
+    return tracked;
+  }
+
+  const reminderService = new ReminderService({
+    db,
+    attentionGate,
+    modelGateway: ports.modelGateway,
+    clock: ports.clock,
+    timezoneOffsetMinutes,
+    trackTask
+  });
 
   function toReplyTarget(message: ChannelInboundMessage): ChannelTarget {
     return {
@@ -120,6 +159,20 @@ export function createKokoroRuntime(
       conversationType: message.conversationType,
       conversationId: message.conversationId,
       recipientId: message.senderId
+    };
+  }
+
+  function resolveDefaultOwnerTarget(): ChannelTarget {
+    const latest = db.getLatestOwnerTarget(options.ownerIds);
+    if (latest) {
+      return latest;
+    }
+    const primaryOwner = options.ownerIds[0] ?? "owner";
+    return {
+      channelId: "qq-personal",
+      conversationType: "private",
+      conversationId: `private:${primaryOwner}`,
+      recipientId: primaryOwner
     };
   }
 
@@ -131,12 +184,23 @@ export function createKokoroRuntime(
       return;
     }
 
+    const replyTarget = toReplyTarget(sourceMessage);
+    const reminderResult = await reminderService.tryHandleReminderDirective(
+      sourceMessage,
+      directiveText,
+      replyTarget
+    );
+    if (stopped) {
+      return;
+    }
+    if (reminderResult.handled && reminderResult.replyText) {
+      await ports.channel.sendText(replyTarget, reminderResult.replyText);
+      return;
+    }
+
     const profileEditResult = profileStore.applyDirectiveEdit(directiveText);
     if (profileEditResult.matched && profileEditResult.replyText) {
-      await ports.channel.sendText(
-        toReplyTarget(sourceMessage),
-        profileEditResult.replyText
-      );
+      await ports.channel.sendText(replyTarget, profileEditResult.replyText);
       return;
     }
 
@@ -153,15 +217,7 @@ export function createKokoroRuntime(
       return;
     }
     db.recordUsage("replyDirective", response.usage, ports.clock.now().getTime());
-    await ports.channel.sendText(toReplyTarget(sourceMessage), response.data.replyText);
-  }
-
-  function trackTask(promise: Promise<void>): Promise<void> {
-    const tracked = promise.finally(() => {
-      activeTasks.delete(tracked);
-    });
-    activeTasks.add(tracked);
-    return tracked;
+    await ports.channel.sendText(replyTarget, response.data.replyText);
   }
 
   const aggregator = new InboundAggregator({
@@ -267,6 +323,7 @@ export function createKokoroRuntime(
       profileStore.ensureInitialized();
       knowledgeIndex.syncMissingVectors();
       await ports.channel.start((message) => trackTask(handleInbound(message)));
+      reminderService.restorePendingReminders();
 
       for (const pendingCapture of db.listInProgressCaptures()) {
         trackTask(
@@ -286,12 +343,46 @@ export function createKokoroRuntime(
       }
     },
 
+    submitTaskOutcome(
+      input: TaskOutcomeInput
+    ): Promise<AttentionGateDecision> {
+      if (stopped) {
+        return Promise.reject(new Error("KokoroRuntime has been stopped"));
+      }
+      const target = input.target ?? resolveDefaultOwnerTarget();
+      const decisionPromise = attentionGate.submit({
+        ...input,
+        target
+      });
+      trackTask(
+        decisionPromise.then(
+          () => undefined,
+          () => undefined
+        )
+      );
+      return decisionPromise;
+    },
+
+    listAttentionGateLogs(limit?: number): AttentionGateLogRecord[] {
+      return db.listAttentionGateLogs(limit);
+    },
+
+    listTasks(filter?: {
+      kind?: TaskKind;
+      status?: TaskStatus;
+      limit?: number;
+    }): TaskRecord[] {
+      return db.listTasks(filter);
+    },
+
     async stop(): Promise<void> {
       if (stopped) {
         return;
       }
       stopped = true;
       aggregator.dispose();
+      reminderService.dispose();
+      attentionGate.markStopped();
       digestor.markStopped();
       await ports.channel.stop();
       while (activeTasks.size > 0) {

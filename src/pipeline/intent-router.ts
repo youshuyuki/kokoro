@@ -1,6 +1,11 @@
 import type { ChannelInboundMessage } from "../domain/types.js";
 import type { Clock } from "../ports/clock.js";
 import type { ModelGateway } from "../ports/model-gateway.js";
+import {
+  hasReminderDirectiveCue,
+  parseNaturalReminder
+} from "../tasks/reminder-parser.js";
+import { resolveTimezoneOffsetMinutes } from "../time/local-time.js";
 import type { WorkspaceDatabase } from "../workspace/database.js";
 import { parseProfileEditDirective } from "../workspace/profile-store.js";
 import { extractLinksFromMessage } from "./capture-digestor.js";
@@ -23,18 +28,24 @@ export class IntentRouter {
   private readonly db: WorkspaceDatabase;
   private readonly clock: Clock;
   private readonly directiveConfidenceThreshold: number;
+  private readonly timezoneOffsetMinutes: number;
 
   constructor(deps: {
     modelGateway: ModelGateway;
     db: WorkspaceDatabase;
     clock: Clock;
     directiveConfidenceThreshold?: number;
+    timezoneOffsetMinutes?: number;
   }) {
     this.modelGateway = deps.modelGateway;
     this.db = deps.db;
     this.clock = deps.clock;
     this.directiveConfidenceThreshold =
       deps.directiveConfidenceThreshold ?? DEFAULT_DIRECTIVE_CONFIDENCE_THRESHOLD;
+    this.timezoneOffsetMinutes = resolveTimezoneOffsetMinutes(
+      deps.clock,
+      deps.timezoneOffsetMinutes
+    );
   }
 
   detectImmediateAction(message: ChannelInboundMessage): ImmediateAction {
@@ -45,11 +56,19 @@ export class IntentRouter {
     if (DIGEST_PULL_REGEX.test(trimmed)) {
       return { kind: "digest_pull" };
     }
-    if (
-      !this.hasQuietCaptureOverride(trimmed) &&
-      parseProfileEditDirective(trimmed) !== undefined
-    ) {
-      return { kind: "immediate_directive", text: trimmed };
+    if (!this.hasQuietCaptureOverride(trimmed)) {
+      if (parseProfileEditDirective(trimmed) !== undefined) {
+        return { kind: "immediate_directive", text: trimmed };
+      }
+      const nowMs = this.clock.now().getTime();
+      if (
+        parseNaturalReminder(trimmed, nowMs, this.timezoneOffsetMinutes) !==
+          undefined ||
+        (this.modelGateway.parseReminder !== undefined &&
+          hasReminderDirectiveCue(trimmed))
+      ) {
+        return { kind: "immediate_directive", text: trimmed };
+      }
     }
     return { kind: "buffered" };
   }
