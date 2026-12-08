@@ -6,8 +6,15 @@ import type {
 
 export type InboundMessageHandler = (message: ChannelInboundMessage) => Promise<void> | void;
 
+export interface ChannelLifecycleHooks {
+  onConnected?: () => Promise<void> | void;
+}
+
 export interface ChannelPort {
-  start(onInbound: InboundMessageHandler): Promise<void>;
+  start(
+    onInbound: InboundMessageHandler,
+    hooks?: ChannelLifecycleHooks
+  ): Promise<void>;
   stop(): Promise<void>;
   sendText(target: ChannelTarget, text: string): Promise<void>;
   sendForwardDigest(target: ChannelTarget, payload: DigestForwardPayload): Promise<void>;

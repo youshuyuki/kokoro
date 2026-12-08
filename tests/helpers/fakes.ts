@@ -4,6 +4,7 @@ import type {
   DigestForwardPayload
 } from "../../src/domain/types.js";
 import type {
+  ChannelLifecycleHooks,
   ChannelPort,
   InboundMessageHandler
 } from "../../src/ports/channel.js";
@@ -115,11 +116,14 @@ export interface SentForwardDigestRecord {
 
 export class FakeChannelPort implements ChannelPort {
   private inboundHandler: InboundMessageHandler | undefined;
+  private lifecycleHooks: ChannelLifecycleHooks | undefined;
   private nextMsgSeq = 1;
   private readonly clock: VirtualClock;
+  private readonly privateHistory = new Map<string, ChannelInboundMessage[]>();
 
   readonly sentTexts: SentTextRecord[] = [];
   readonly sentForwardDigests: SentForwardDigestRecord[] = [];
+  readonly fetchHistoryCalls: Array<{ conversationId: string; count?: number }> = [];
   forwardDigestError: Error | undefined;
   started = false;
   stopped = false;
@@ -128,8 +132,12 @@ export class FakeChannelPort implements ChannelPort {
     this.clock = clock;
   }
 
-  async start(onInbound: InboundMessageHandler): Promise<void> {
+  async start(
+    onInbound: InboundMessageHandler,
+    hooks?: ChannelLifecycleHooks
+  ): Promise<void> {
     this.inboundHandler = onInbound;
+    this.lifecycleHooks = hooks;
     this.started = true;
     this.stopped = false;
   }
@@ -137,6 +145,7 @@ export class FakeChannelPort implements ChannelPort {
   async stop(): Promise<void> {
     this.stopped = true;
     this.inboundHandler = undefined;
+    this.lifecycleHooks = undefined;
   }
 
   async sendText(target: ChannelTarget, text: string): Promise<void> {
@@ -153,16 +162,36 @@ export class FakeChannelPort implements ChannelPort {
     this.sentForwardDigests.push({ target, payload });
   }
 
-  async emitInbound(
-    partial: Partial<ChannelInboundMessage> & Pick<ChannelInboundMessage, "text">
-  ): Promise<ChannelInboundMessage> {
-    if (!this.inboundHandler) {
-      throw new Error("FakeChannelPort is not started");
-    }
+  setPrivateHistory(
+    ownerId: string,
+    messages: Array<Partial<ChannelInboundMessage> & Pick<ChannelInboundMessage, "text">>
+  ): void {
+    const key = ownerId.replace(/^private:/, "");
+    const built = messages.map((partial) => this.buildInboundMessage(partial, key));
+    this.privateHistory.set(key, built);
+  }
+
+  async fetchPrivateHistory(
+    conversationId: string,
+    options?: { count?: number }
+  ): Promise<ChannelInboundMessage[]> {
+    this.fetchHistoryCalls.push({ conversationId, count: options?.count });
+    const key = conversationId.replace(/^private:/, "");
+    return [...(this.privateHistory.get(key) ?? [])];
+  }
+
+  async simulateReconnect(): Promise<void> {
+    await this.lifecycleHooks?.onConnected?.();
+  }
+
+  private buildInboundMessage(
+    partial: Partial<ChannelInboundMessage> & Pick<ChannelInboundMessage, "text">,
+    defaultOwner = "owner-1"
+  ): ChannelInboundMessage {
     const seq = this.nextMsgSeq++;
-    const senderId = partial.senderId ?? "owner-1";
+    const senderId = partial.senderId ?? defaultOwner;
     const conversationType = partial.conversationType ?? "private";
-    const message: ChannelInboundMessage = {
+    return {
       messageId: partial.messageId ?? `msg-${seq}`,
       channelId: partial.channelId ?? "qq-personal",
       senderId,
@@ -177,6 +206,15 @@ export class FakeChannelPort implements ChannelPort {
       attachments: partial.attachments,
       rawMetadata: partial.rawMetadata
     };
+  }
+
+  async emitInbound(
+    partial: Partial<ChannelInboundMessage> & Pick<ChannelInboundMessage, "text">
+  ): Promise<ChannelInboundMessage> {
+    if (!this.inboundHandler) {
+      throw new Error("FakeChannelPort is not started");
+    }
+    const message = this.buildInboundMessage(partial);
     await this.inboundHandler(message);
     return message;
   }

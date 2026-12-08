@@ -109,6 +109,9 @@ export function createKokoroRuntime(
   });
 
   const activeTasks = new Set<Promise<void>>();
+  let catchUpChain: Promise<void> = Promise.resolve();
+  let inFlightPrep: Promise<void> | undefined;
+  const digestByCaptureId = new Map<string, Promise<void>>();
   let started = false;
   let stopped = false;
 
@@ -148,6 +151,119 @@ export function createKokoroRuntime(
     return tracked;
   }
 
+  async function runOfflineCatchUp(): Promise<void> {
+    if (stopped || !ports.channel.fetchPrivateHistory) {
+      return;
+    }
+
+    const collected: ChannelInboundMessage[] = [];
+    for (const ownerId of options.ownerIds) {
+      if (stopped) {
+        return;
+      }
+      try {
+        const history = await ports.channel.fetchPrivateHistory(ownerId);
+        collected.push(...history);
+      } catch (err) {
+        console.error(
+          `[kokoro] Failed to fetch private history for owner ${ownerId}:`,
+          err
+        );
+      }
+    }
+
+    collected.sort((a, b) => {
+      if (a.timestampMs !== b.timestampMs) {
+        return a.timestampMs - b.timestampMs;
+      }
+      return a.messageId.localeCompare(b.messageId);
+    });
+
+    for (const message of collected) {
+      if (stopped) {
+        return;
+      }
+      await handleInbound(message);
+    }
+
+    if (!stopped && collected.length > 0) {
+      aggregator.flushExpired(ports.clock.now().getTime());
+    }
+  }
+
+  function scheduleOfflineCatchUp(): Promise<void> {
+    const next = catchUpChain
+      .then(() => runOfflineCatchUp())
+      .catch((err) => {
+        console.error("[kokoro] Failed during offline catch-up:", err);
+      });
+    catchUpChain = next;
+    return trackTask(next);
+  }
+
+  function enqueueCaptureDigest(captureId: string): Promise<void> {
+    const prev = digestByCaptureId.get(captureId);
+    const run = prev
+      ? prev.then(() => digestor.digestCapture(captureId))
+      : digestor.digestCapture(captureId);
+    const next = run.then(() => undefined);
+    digestByCaptureId.set(captureId, next);
+    return next.finally(() => {
+      if (digestByCaptureId.get(captureId) === next) {
+        digestByCaptureId.delete(captureId);
+      }
+    });
+  }
+
+  async function prepareFlushBatch(
+    messages: ChannelInboundMessage[]
+  ): Promise<string[]> {
+    if (stopped || messages.length === 0) {
+      return [];
+    }
+
+    const batchQuotesExistingCapture = messages.some(
+      (m) =>
+        m.replyToMessageId &&
+        db.findCaptureIdBySourceMessage(m.channelId, m.replyToMessageId) !== undefined
+    );
+
+    if (!batchQuotesExistingCapture) {
+      const intent = await intentRouter.classifyBatch(messages);
+      if (stopped) {
+        return [];
+      }
+      if (intent === "directive") {
+        const combinedText = messages
+          .map((m) => m.text.trim())
+          .filter(Boolean)
+          .join("\n");
+        db.updateMessagesClassification(
+          messages[0].channelId,
+          messages.map((m) => m.messageId),
+          "directive"
+        );
+        await handleDirective(messages[messages.length - 1], combinedText);
+        return [];
+      }
+    }
+
+    const { appendGroups, newCaptureMessages } = partitionCaptureBatch(messages, db);
+    const ids = new Set<string>();
+
+    for (const [captureId, groupedMessages] of appendGroups.entries()) {
+      digestor.appendMessagesToCapture(captureId, groupedMessages);
+      ids.add(captureId);
+    }
+
+    if (newCaptureMessages.length > 0) {
+      const capture = digestor.createCaptureSync(newCaptureMessages);
+      ids.add(capture.id);
+    }
+
+    return [...ids];
+  }
+
   const aggregator = new InboundAggregator({
     clock: ports.clock,
     debounceMs,
@@ -155,52 +271,31 @@ export function createKokoroRuntime(
       trackTask(task);
     },
     onFlush: async (messages) => {
-      if (stopped || messages.length === 0) {
+      const previousPrep = inFlightPrep;
+      const prepPromise = (
+        previousPrep
+          ? previousPrep.then(() => prepareFlushBatch(messages))
+          : prepareFlushBatch(messages)
+      );
+      const settledPrep = prepPromise.then(
+        () => undefined,
+        () => undefined
+      );
+      inFlightPrep = settledPrep;
+      let captureIdsToDigest: string[];
+      try {
+        captureIdsToDigest = await prepPromise;
+      } finally {
+        if (inFlightPrep === settledPrep) {
+          inFlightPrep = undefined;
+        }
+      }
+
+      if (stopped || captureIdsToDigest.length === 0) {
         return;
       }
 
-      const batchQuotesExistingCapture = messages.some(
-        (m) =>
-          m.replyToMessageId &&
-          db.findCaptureIdBySourceMessage(m.channelId, m.replyToMessageId) !== undefined
-      );
-
-      if (!batchQuotesExistingCapture) {
-        const intent = await intentRouter.classifyBatch(messages);
-        if (stopped) {
-          return;
-        }
-        if (intent === "directive") {
-          const combinedText = messages
-            .map((m) => m.text.trim())
-            .filter(Boolean)
-            .join("\n");
-          db.updateMessagesClassification(
-            messages[0].channelId,
-            messages.map((m) => m.messageId),
-            "directive"
-          );
-          await handleDirective(messages[messages.length - 1], combinedText);
-          return;
-        }
-      }
-
-      const { appendGroups, newCaptureMessages } = partitionCaptureBatch(messages, db);
-      const captureIdsToDigest = new Set<string>();
-
-      for (const [captureId, groupedMessages] of appendGroups.entries()) {
-        digestor.appendMessagesToCapture(captureId, groupedMessages);
-        captureIdsToDigest.add(captureId);
-      }
-
-      if (newCaptureMessages.length > 0) {
-        const capture = digestor.createCaptureSync(newCaptureMessages);
-        captureIdsToDigest.add(capture.id);
-      }
-
-      for (const captureId of captureIdsToDigest) {
-        await digestor.digestCapture(captureId);
-      }
+      await Promise.all(captureIdsToDigest.map((id) => enqueueCaptureDigest(id)));
     }
   });
 
@@ -250,7 +345,26 @@ export function createKokoroRuntime(
       started = true;
       profileStore.ensureInitialized();
       knowledgeIndex.syncMissingVectors();
-      await ports.channel.start((message) => trackTask(handleInbound(message)));
+
+      let starting = true;
+      let connectedHookFiredDuringStart = false;
+
+      await ports.channel.start(
+        (message) => trackTask(handleInbound(message)),
+        {
+          onConnected: () => {
+            if (starting) {
+              connectedHookFiredDuringStart = true;
+            }
+            return scheduleOfflineCatchUp();
+          }
+        }
+      );
+      starting = false;
+
+      if (!connectedHookFiredDuringStart) {
+        await scheduleOfflineCatchUp();
+      }
 
       for (const pendingCapture of db.listInProgressCaptures()) {
         trackTask(
