@@ -11,6 +11,9 @@ import type {
 } from "../../src/ports/channel.js";
 import type { Clock } from "../../src/ports/clock.js";
 import type {
+  BilibiliAudioResult,
+  BilibiliSubtitlesResult,
+  BilibiliVideoProbeResult,
   ExternalToolsPort,
   ExtractVideoKeyframesResult,
   WebPageContent,
@@ -29,8 +32,12 @@ import type {
   PlanResearchStepResult,
   ReplyDirectiveInput,
   ReplyDirectiveResult,
+  SummarizePodcastChaptersInput,
+  SummarizePodcastChaptersResult,
   SynthesizeResearchInput,
-  SynthesizeResearchResult
+  SynthesizeResearchResult,
+  TranscribeAudioInput,
+  TranscribeAudioResult
 } from "../../src/ports/model-gateway.js";
 
 interface ScheduledTimer {
@@ -272,6 +279,8 @@ export class FakeModelGateway implements ModelGateway {
   readonly digestCalls: DigestCaptureInput[] = [];
   readonly replyCalls: ReplyDirectiveInput[] = [];
   readonly analyzeImageCalls: AnalyzeImageInput[] = [];
+  readonly transcribeAudioCalls: TranscribeAudioInput[] = [];
+  readonly summarizePodcastChaptersCalls: SummarizePodcastChaptersInput[] = [];
   readonly planResearchStepCalls: PlanResearchStepInput[] = [];
   readonly synthesizeResearchCalls: SynthesizeResearchInput[] = [];
 
@@ -287,6 +296,12 @@ export class FakeModelGateway implements ModelGateway {
   onAnalyzeImage?: (
     input: AnalyzeImageInput
   ) => Promise<AnalyzeImageResult> | AnalyzeImageResult;
+  onTranscribeAudio?: (
+    input: TranscribeAudioInput
+  ) => Promise<TranscribeAudioResult> | TranscribeAudioResult;
+  onSummarizePodcastChapters?: (
+    input: SummarizePodcastChaptersInput
+  ) => Promise<SummarizePodcastChaptersResult> | SummarizePodcastChaptersResult;
   onPlanResearchStep?: (
     input: PlanResearchStepInput
   ) => Promise<PlanResearchStepResult> | PlanResearchStepResult;
@@ -305,6 +320,40 @@ export class FakeModelGateway implements ModelGateway {
       return {
         data,
         usage: { inputTokens: 120, outputTokens: 45, totalTokens: 165, model: "fake-vision" }
+      };
+    };
+  }
+
+  get transcribeAudio(): ModelGateway["transcribeAudio"] {
+    const handler = this.onTranscribeAudio;
+    if (!handler) {
+      return undefined;
+    }
+    return async (
+      input: TranscribeAudioInput
+    ): Promise<ModelResponse<TranscribeAudioResult>> => {
+      this.transcribeAudioCalls.push(input);
+      const data = await handler(input);
+      return {
+        data,
+        usage: { inputTokens: 300, outputTokens: 80, totalTokens: 380, model: "fake-asr" }
+      };
+    };
+  }
+
+  get summarizePodcastChapters(): ModelGateway["summarizePodcastChapters"] {
+    const handler = this.onSummarizePodcastChapters;
+    if (!handler) {
+      return undefined;
+    }
+    return async (
+      input: SummarizePodcastChaptersInput
+    ): Promise<ModelResponse<SummarizePodcastChaptersResult>> => {
+      this.summarizePodcastChaptersCalls.push(input);
+      const data = await handler(input);
+      return {
+        data,
+        usage: { inputTokens: 600, outputTokens: 180, totalTokens: 780, model: "fake-main" }
       };
     };
   }
@@ -396,16 +445,27 @@ export class FakeModelGateway implements ModelGateway {
 
 export class FakeExternalToolsPort implements ExternalToolsPort {
   readonly fetchedUrls: string[] = [];
+  readonly probedBilibiliUrls: string[] = [];
+  readonly fetchedSubtitleUrls: string[] = [];
+  readonly extractedAudioUrls: string[] = [];
   readonly webSearchQueries: string[] = [];
   readonly extractedKeyframeRequests: Array<{
     url: string;
-    options?: { maxFrames?: number; instruction?: string };
+    options?: { maxFrames?: number; instruction?: string; durationSeconds?: number };
   }> = [];
   onFetchWebPage?: (url: string) => Promise<WebPageContent | undefined>;
+  onProbeBilibiliVideo?: (
+    url: string
+  ) => Promise<BilibiliVideoProbeResult | undefined>;
+  onFetchBilibiliSubtitles?: (
+    url: string,
+    options?: { probe?: BilibiliVideoProbeResult }
+  ) => Promise<BilibiliSubtitlesResult | undefined>;
+  onExtractBilibiliAudio?: (url: string) => Promise<BilibiliAudioResult | undefined>;
   onWebSearch?: (query: string) => Promise<WebSearchResultItem[]>;
   onExtractBilibiliKeyframes?: (
     url: string,
-    options?: { maxFrames?: number; instruction?: string }
+    options?: { maxFrames?: number; instruction?: string; durationSeconds?: number }
   ) => Promise<ExtractVideoKeyframesResult | undefined>;
 
   async fetchWebPage(url: string): Promise<WebPageContent | undefined> {
@@ -414,6 +474,42 @@ export class FakeExternalToolsPort implements ExternalToolsPort {
       return this.onFetchWebPage(url);
     }
     return undefined;
+  }
+
+  get probeBilibiliVideo(): ExternalToolsPort["probeBilibiliVideo"] {
+    const handler = this.onProbeBilibiliVideo;
+    if (!handler) {
+      return undefined;
+    }
+    return async (url: string): Promise<BilibiliVideoProbeResult | undefined> => {
+      this.probedBilibiliUrls.push(url);
+      return handler(url);
+    };
+  }
+
+  get fetchBilibiliSubtitles(): ExternalToolsPort["fetchBilibiliSubtitles"] {
+    const handler = this.onFetchBilibiliSubtitles;
+    if (!handler) {
+      return undefined;
+    }
+    return async (
+      url: string,
+      options?: { probe?: BilibiliVideoProbeResult }
+    ): Promise<BilibiliSubtitlesResult | undefined> => {
+      this.fetchedSubtitleUrls.push(url);
+      return handler(url, options);
+    };
+  }
+
+  get extractBilibiliAudio(): ExternalToolsPort["extractBilibiliAudio"] {
+    const handler = this.onExtractBilibiliAudio;
+    if (!handler) {
+      return undefined;
+    }
+    return async (url: string): Promise<BilibiliAudioResult | undefined> => {
+      this.extractedAudioUrls.push(url);
+      return handler(url);
+    };
   }
 
   async webSearch(query: string): Promise<WebSearchResultItem[]> {
@@ -431,7 +527,7 @@ export class FakeExternalToolsPort implements ExternalToolsPort {
     }
     return async (
       url: string,
-      options?: { maxFrames?: number; instruction?: string }
+      options?: { maxFrames?: number; instruction?: string; durationSeconds?: number }
     ): Promise<ExtractVideoKeyframesResult | undefined> => {
       this.extractedKeyframeRequests.push({ url, options });
       return handler(url, options);

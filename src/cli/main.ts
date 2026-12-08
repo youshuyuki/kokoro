@@ -5,6 +5,7 @@ import {
   OpenAIModelGateway,
   type OpenAIModelGatewayConfig
 } from "../adapters/openai/openai-model-gateway.js";
+import type { YtdlpToolsOptions } from "../adapters/bilibili/ytdlp-tools.js";
 import { createDefaultExternalTools } from "../adapters/web/http-web-fetcher.js";
 import type { KokoroRuntime } from "../domain/types.js";
 import { systemClock } from "../ports/clock.js";
@@ -17,7 +18,11 @@ export interface KokoroLiveConfig {
   workspaceDir?: string;
   debounceMs: number;
   napcat: Pick<NapCatChannelOptions, "wsUrl" | "accessToken" | "selfId" | "channelId">;
-  openai: Pick<OpenAIModelGatewayConfig, "router" | "main">;
+  openai: Pick<OpenAIModelGatewayConfig, "router" | "main" | "asr">;
+  ytdlp?: Pick<
+    YtdlpToolsOptions,
+    "ytdlpPath" | "ffmpegPath" | "cookiesFile" | "timeoutMs"
+  >;
 }
 
 function readOptionalEnv(
@@ -79,6 +84,42 @@ export function loadKokoroLiveConfig(
   const sharedBaseUrl =
     readOptionalEnv(env, "OPENAI_BASE_URL") ?? "https://api.openai.com/v1";
 
+  const asrBaseUrl = readOptionalEnv(env, "KOKORO_ASR_BASE_URL");
+  const asrApiKey = readOptionalEnv(env, "KOKORO_ASR_API_KEY");
+  const asrModel = readOptionalEnv(env, "KOKORO_ASR_MODEL");
+  const asrConfig =
+    asrBaseUrl || asrApiKey || asrModel
+      ? {
+          baseUrl: asrBaseUrl ?? sharedBaseUrl,
+          apiKey:
+            asrApiKey ??
+            readOptionalEnv(env, "KOKORO_MAIN_API_KEY") ??
+            resolveRequiredApiKey(env, "KOKORO_ASR_API_KEY", "OPENAI_API_KEY"),
+          model: asrModel ?? "whisper-1"
+        }
+      : undefined;
+
+  const ytdlpPath = readOptionalEnv(env, "KOKORO_YTDLP_PATH");
+  const ffmpegPath = readOptionalEnv(env, "KOKORO_FFMPEG_PATH");
+  const cookiesFile = readOptionalEnv(env, "KOKORO_BILIBILI_COOKIES_FILE");
+  const rawYtdlpTimeout = readOptionalEnv(env, "KOKORO_YTDLP_TIMEOUT_MS");
+  const ytdlpTimeoutMs = rawYtdlpTimeout ? Number(rawYtdlpTimeout) : undefined;
+  if (
+    ytdlpTimeoutMs !== undefined &&
+    (!Number.isFinite(ytdlpTimeoutMs) || ytdlpTimeoutMs <= 0)
+  ) {
+    throw new RangeError(`Invalid KOKORO_YTDLP_TIMEOUT_MS: ${rawYtdlpTimeout}`);
+  }
+  const ytdlpConfig =
+    ytdlpPath || ffmpegPath || cookiesFile || ytdlpTimeoutMs !== undefined
+      ? {
+          ...(ytdlpPath ? { ytdlpPath } : {}),
+          ...(ffmpegPath ? { ffmpegPath } : {}),
+          ...(cookiesFile ? { cookiesFile } : {}),
+          ...(ytdlpTimeoutMs !== undefined ? { timeoutMs: ytdlpTimeoutMs } : {})
+        }
+      : undefined;
+
   return {
     ownerIds,
     dataDir,
@@ -101,8 +142,10 @@ export function loadKokoroLiveConfig(
         baseUrl: readOptionalEnv(env, "KOKORO_MAIN_BASE_URL") ?? sharedBaseUrl,
         apiKey: resolveRequiredApiKey(env, "KOKORO_MAIN_API_KEY", "OPENAI_API_KEY"),
         model: readOptionalEnv(env, "KOKORO_MAIN_MODEL") ?? "gpt-4o"
-      }
-    }
+      },
+      ...(asrConfig ? { asr: asrConfig } : {})
+    },
+    ...(ytdlpConfig ? { ytdlp: ytdlpConfig } : {})
   };
 }
 
@@ -116,7 +159,9 @@ export function createLiveKokoroRuntimeFromConfig(
     {
       channel,
       modelGateway,
-      externalTools: createDefaultExternalTools(),
+      externalTools: createDefaultExternalTools(
+        config.ytdlp ? { ytdlp: config.ytdlp } : undefined
+      ),
       clock: systemClock
     },
     {

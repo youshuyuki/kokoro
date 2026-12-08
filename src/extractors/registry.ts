@@ -1,13 +1,19 @@
 import type {
+  CaptureExtractMetadata,
   CaptureLink,
   CaptureRecord,
   CaptureSourceItem,
-  ExtractionQuality
+  ExtractionQuality,
+  OwnerProfile
 } from "../domain/types.js";
 import type { ChannelPort } from "../ports/channel.js";
 import type { Clock } from "../ports/clock.js";
 import type { ExternalToolsPort } from "../ports/external-tools.js";
-import type { ModelGateway, TokenUsage } from "../ports/model-gateway.js";
+import type {
+  DigestCaptureResult,
+  ModelGateway,
+  TokenUsage
+} from "../ports/model-gateway.js";
 
 export type ExtractorKind = "builtin" | "cli" | "mcp" | "custom";
 
@@ -39,6 +45,8 @@ export interface ExtractorContext {
   channel?: ChannelPort;
   modelGateway: ModelGateway;
   externalTools: ExternalToolsPort;
+  profile?: OwnerProfile;
+  profileContext?: string;
   recordUsage?: (operation: string, usage: TokenUsage) => void;
   clock?: Clock;
   maxForwardDepth?: number;
@@ -53,6 +61,8 @@ export interface ContentExtractionResult {
   error?: string;
   handledUrls?: string[];
   suggestedTitle?: string;
+  extractMetadata?: CaptureExtractMetadata;
+  precomputedDigest?: DigestCaptureResult;
 }
 
 export interface ContentExtractor {
@@ -79,6 +89,8 @@ export interface AggregatedExtractionResult {
   extractedPages: ExtractedPageInfo[];
   discoveredLinks: CaptureLink[];
   suggestedTitle?: string;
+  extractMetadata?: CaptureExtractMetadata;
+  precomputedDigest?: DigestCaptureResult;
   extractorRuns: ExtractorRunSummary[];
 }
 
@@ -173,6 +185,8 @@ export class ExtractorRegistry {
     const extractorRuns: ExtractorRunSummary[] = [];
     let extractionQuality: ExtractionQuality = "full";
     let suggestedTitle: string | undefined;
+    let mergedExtractMetadata: CaptureExtractMetadata | undefined;
+    let precomputedDigest: DigestCaptureResult | undefined;
 
     for (const { extractor } of this.entries) {
       const ctx: ExtractorContext = {
@@ -237,6 +251,15 @@ export class ExtractorRegistry {
         if (result.suggestedTitle && !suggestedTitle) {
           suggestedTitle = result.suggestedTitle;
         }
+        if (result.extractMetadata) {
+          mergedExtractMetadata = {
+            ...(mergedExtractMetadata ?? {}),
+            ...result.extractMetadata
+          };
+        }
+        if (result.precomputedDigest && !precomputedDigest) {
+          precomputedDigest = result.precomputedDigest;
+        }
         if (result.quality === "limited") {
           extractionQuality = "limited";
         }
@@ -279,6 +302,8 @@ export class ExtractorRegistry {
       extractedPages,
       discoveredLinks,
       ...(suggestedTitle ? { suggestedTitle } : {}),
+      ...(mergedExtractMetadata ? { extractMetadata: mergedExtractMetadata } : {}),
+      ...(precomputedDigest ? { precomputedDigest } : {}),
       extractorRuns
     };
   }

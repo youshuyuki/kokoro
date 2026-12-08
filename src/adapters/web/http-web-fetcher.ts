@@ -2,6 +2,10 @@ import type {
   ExternalToolsPort,
   WebPageContent
 } from "../../ports/external-tools.js";
+import {
+  createYtdlpExternalTools,
+  type YtdlpToolsOptions
+} from "../bilibili/ytdlp-tools.js";
 
 export interface HttpWebFetcherOptions {
   timeoutMs?: number;
@@ -289,11 +293,17 @@ export class HttpWebFetcher {
   }
 }
 
+export interface DefaultExternalToolsOptions extends HttpWebFetcherOptions {
+  ytdlp?: YtdlpToolsOptions;
+}
+
 export function createDefaultExternalTools(
-  options?: HttpWebFetcherOptions
+  options?: DefaultExternalToolsOptions
 ): ExternalToolsPort {
   const fetcher = new HttpWebFetcher(options);
+  const ytdlp = createYtdlpExternalTools(options?.ytdlp);
   return {
-    fetchWebPage: (url) => fetcher.fetchWebPage(url)
+    fetchWebPage: (url) => fetcher.fetchWebPage(url),
+    ...ytdlp
   };
 }

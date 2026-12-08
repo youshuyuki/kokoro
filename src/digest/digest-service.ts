@@ -92,6 +92,14 @@ function renderDigestText(
           : " [提取受限，已保留原链与批注]"
         : "";
     lines.push(`核心摘要：${entry.summary}${qualityTag}`);
+    if (entry.chapters && entry.chapters.length > 0) {
+      lines.push("章节要点：");
+      for (const ch of entry.chapters) {
+        const ts = ch.startTime ? `[${ch.startTime}] ` : "";
+        const sum = ch.summary ? `：${ch.summary}` : "";
+        lines.push(`  - ${ts}${ch.title}${sum}`);
+      }
+    }
     lines.push(
       `原始批注：${entry.rawAnnotations.length > 0 ? entry.rawAnnotations.join(" / ") : "无"}`
     );
@@ -176,6 +184,10 @@ export class DigestService {
         capture.summary ??
         (capture.rawAnnotations.join("；") || capture.rawText),
       keyPoints: capture.keyPoints,
+      ...(capture.extractMetadata?.chapters &&
+      capture.extractMetadata.chapters.length > 0
+        ? { chapters: capture.extractMetadata.chapters }
+        : {}),
       rawAnnotations: capture.rawAnnotations,
       relatedCaptures: capture.relatedCaptures,
       extractionQuality: capture.extractionQuality,

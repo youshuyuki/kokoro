@@ -14,7 +14,7 @@ import type {
   ExtractedPageInfo,
   ShareCardMetadata
 } from "../extractors/registry.js";
-import type { ExtractedKeyframe } from "./external-tools.js";
+import type { ExtractedKeyframe, SubtitleCue } from "./external-tools.js";
 
 export interface TokenUsage {
   inputTokens: number;
@@ -205,6 +205,61 @@ export interface ParseReminderResult {
   reason?: string;
 }
 
+export interface TranscribeAudioInput {
+  captureId?: string;
+  url?: string;
+  filePath?: string;
+  audioBuffer?: Uint8Array;
+  fileName?: string;
+  mimeType?: string;
+  durationSeconds?: number;
+  language?: string;
+  responseFormat?: "json" | "verbose_json" | "text" | "srt" | "vtt";
+  model?: string;
+}
+
+export interface TranscribeAudioSegment {
+  startSeconds: number;
+  endSeconds: number;
+  text: string;
+}
+
+export interface TranscribeAudioResult {
+  text: string;
+  language?: string;
+  durationSeconds?: number;
+  segments?: TranscribeAudioSegment[];
+}
+
+export interface PodcastChapterItem {
+  title: string;
+  startTime?: string;
+  summary?: string;
+}
+
+export interface SummarizePodcastChaptersInput {
+  captureId?: string;
+  title?: string;
+  durationSeconds: number;
+  transcript: string;
+  topComments?: string[];
+  annotations?: string[];
+  visualFindings?: string[];
+  profileContext?: string;
+  profile?: OwnerProfile;
+  cues?: SubtitleCue[];
+  maxChunkChars?: number;
+}
+
+export interface SummarizePodcastChaptersResult {
+  title?: string;
+  summary: string;
+  chapters: PodcastChapterItem[];
+  keyPoints: string[];
+  tags?: string[];
+  worthWatching?: string;
+}
+
 export interface ResearchToolCall {
   id: string;
   toolName: "web_search" | "fetch_web_page" | (string & {});
@@ -321,6 +376,12 @@ export interface ModelGateway {
   analyzeImage?(
     input: AnalyzeImageInput
   ): Promise<ModelResponse<AnalyzeImageResult>>;
+  transcribeAudio?(
+    input: TranscribeAudioInput
+  ): Promise<ModelResponse<TranscribeAudioResult>>;
+  summarizePodcastChapters?(
+    input: SummarizePodcastChaptersInput
+  ): Promise<ModelResponse<SummarizePodcastChaptersResult>>;
   evaluateRelatedCaptures?(
     input: EvaluateRelatedCapturesInput
   ): Promise<ModelResponse<EvaluateRelatedCapturesResult>>;
