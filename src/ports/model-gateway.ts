@@ -1,4 +1,5 @@
 import type {
+  AttentionSourceType,
   CaptureLink,
   CaptureSourceItem,
   DigestEntryPayload,
@@ -113,6 +114,36 @@ export interface ReplyDirectiveResult {
   replyText: string;
 }
 
+export interface EvaluateAttentionInput {
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  title?: string;
+  messageText: string;
+  highSignal?: boolean;
+  requiresOwnerDecision?: boolean;
+  profileContext?: string;
+}
+
+export interface EvaluateAttentionResult {
+  shouldNotify: boolean;
+  urgency: "low" | "normal" | "high";
+  reason: string;
+}
+
+export interface ParseReminderInput {
+  text: string;
+  nowMs: number;
+  timezoneOffsetMinutes: number;
+  localNowText: string;
+}
+
+export interface ParseReminderResult {
+  isReminder: boolean;
+  triggerAtMs?: number;
+  reminderText?: string;
+  reason?: string;
+}
+
 export interface ModelGateway {
   classifyIntent(
     input: IntentClassificationInput
@@ -129,4 +160,10 @@ export interface ModelGateway {
   extractProfileUpdates?(
     input: ExtractProfileUpdatesInput
   ): Promise<ModelResponse<ExtractProfileUpdatesResult>>;
+  evaluateAttention?(
+    input: EvaluateAttentionInput
+  ): Promise<ModelResponse<EvaluateAttentionResult>>;
+  parseReminder?(
+    input: ParseReminderInput
+  ): Promise<ModelResponse<ParseReminderResult>>;
 }

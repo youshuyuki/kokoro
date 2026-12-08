@@ -1,6 +1,7 @@
 export * from "./adapters/napcat/napcat-channel.js";
 export * from "./adapters/napcat/onebot-protocol.js";
 export * from "./adapters/openai/openai-model-gateway.js";
+export * from "./attention/attention-gate.js";
 export * from "./domain/types.js";
 export * from "./ports/channel.js";
 export * from "./ports/clock.js";

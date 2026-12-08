@@ -120,11 +120,87 @@ export interface DigestInProgressItem {
   createdAtMs: number;
 }
 
+export type AttentionSourceType =
+  | "explicit_reminder"
+  | "research_result"
+  | "task_blocked"
+  | "high_signal_alert";
+
+export type AttentionDecision = "allowed" | "suppressed";
+
+export interface AttentionGateLogRecord {
+  id: string;
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  decision: AttentionDecision;
+  reason: string;
+  quietHoursActive: boolean;
+  dailyCount: number;
+  dailyBudget: number;
+  deliveredToDigest: boolean;
+  createdAtMs: number;
+}
+
+export interface AttentionGateDecision {
+  log: AttentionGateLogRecord;
+  deliveredNow: boolean;
+  deferredNotificationId?: string;
+}
+
+export type TaskKind = "explicit_reminder" | "deep_research" | "soft_intent";
+export type TaskStatus =
+  | "scheduled"
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "decayed"
+  | "failed";
+
+export interface TaskRecord {
+  id: string;
+  kind: TaskKind;
+  status: TaskStatus;
+  title?: string;
+  payloadText: string;
+  sourceMessageId?: string;
+  triggerAtMs?: number;
+  target: ChannelTarget;
+  metadata: Record<string, unknown>;
+  resultText?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  completedAtMs?: number;
+}
+
+export interface TaskOutcomeInput {
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  title?: string;
+  summary?: string;
+  messageText: string;
+  target?: ChannelTarget;
+  highSignal?: boolean;
+  requiresOwnerDecision?: boolean;
+}
+
+export interface DigestDeferredNotification {
+  id: string;
+  logId: string;
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  title?: string;
+  summary: string;
+  payloadText: string;
+  reason: string;
+  createdAtMs: number;
+}
+
 export interface DigestForwardPayload {
   digestId: string;
   generatedAtMs: number;
   entries: DigestEntryPayload[];
   inProgressItems: DigestInProgressItem[];
+  deferredNotifications?: DigestDeferredNotification[];
   renderedText: string;
 }
 
@@ -155,10 +231,18 @@ export interface KokoroRuntimeOptions {
   workspaceDir?: string;
   debounceMs?: number;
   directiveConfidenceThreshold?: number;
+  timezoneOffsetMinutes?: number;
 }
 
 export interface KokoroRuntime {
   start(): Promise<void>;
   stop(): Promise<void>;
   whenIdle(): Promise<void>;
+  submitTaskOutcome(input: TaskOutcomeInput): Promise<AttentionGateDecision>;
+  listAttentionGateLogs(limit?: number): AttentionGateLogRecord[];
+  listTasks(filter?: {
+    kind?: TaskKind;
+    status?: TaskStatus;
+    limit?: number;
+  }): TaskRecord[];
 }
