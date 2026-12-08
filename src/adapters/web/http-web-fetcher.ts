@@ -6,6 +6,15 @@ import {
   createYtdlpExternalTools,
   type YtdlpToolsOptions
 } from "../bilibili/ytdlp-tools.js";
+import {
+  decodeHtmlEntities,
+  DEFAULT_WEB_USER_AGENT,
+  readBoundedResponseText
+} from "./html-utils.js";
+import {
+  HttpWebSearcher,
+  type HttpWebSearcherOptions
+} from "./http-web-searcher.js";
 
 export interface HttpWebFetcherOptions {
   timeoutMs?: number;
@@ -18,32 +27,7 @@ export interface HttpWebFetcherOptions {
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_TEXT_LENGTH = 12_000;
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
-const DEFAULT_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Kokoro/0.1";
-
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: " "
-};
-
-function decodeHtmlEntities(input: string): string {
-  return input.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, entity: string) => {
-    const lower = entity.toLowerCase();
-    if (lower.startsWith("#x")) {
-      const code = Number.parseInt(lower.slice(2), 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : full;
-    }
-    if (lower.startsWith("#")) {
-      const code = Number.parseInt(lower.slice(1), 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : full;
-    }
-    return NAMED_ENTITIES[lower] ?? full;
-  });
-}
+const DEFAULT_USER_AGENT = DEFAULT_WEB_USER_AGENT;
 
 function parseMetaTags(html: string): Map<string, string> {
   const metaMap = new Map<string, string>();
@@ -195,12 +179,7 @@ export class HttpWebFetcher {
       });
 
       const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-      const rawBuffer = Buffer.from(await response.arrayBuffer());
-      const boundedBuffer =
-        rawBuffer.byteLength > this.maxBodyBytes
-          ? rawBuffer.subarray(0, this.maxBodyBytes)
-          : rawBuffer;
-      const bodyText = boundedBuffer.toString("utf8");
+      const bodyText = await readBoundedResponseText(response, this.maxBodyBytes);
 
       const looksLikeHtml =
         contentType.includes("html") ||
@@ -295,15 +274,23 @@ export class HttpWebFetcher {
 
 export interface DefaultExternalToolsOptions extends HttpWebFetcherOptions {
   ytdlp?: YtdlpToolsOptions;
+  webSearch?: HttpWebSearcherOptions;
 }
 
 export function createDefaultExternalTools(
   options?: DefaultExternalToolsOptions
 ): ExternalToolsPort {
   const fetcher = new HttpWebFetcher(options);
+  const searcher = new HttpWebSearcher({
+    ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options?.userAgent !== undefined ? { userAgent: options.userAgent } : {}),
+    ...(options?.fetch !== undefined ? { fetch: options.fetch } : {}),
+    ...(options?.webSearch ?? {})
+  });
   const ytdlp = createYtdlpExternalTools(options?.ytdlp);
   return {
     fetchWebPage: (url) => fetcher.fetchWebPage(url),
+    webSearch: (query) => searcher.webSearch(query),
     ...ytdlp
   };
 }

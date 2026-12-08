@@ -338,7 +338,8 @@ describe("OpenAI-compatible tiered ModelGateway contract", () => {
     const usageRecords = db.listUsageRecords();
     expect(usageRecords.map((r) => [r.operation, r.model, r.inputTokens, r.outputTokens, r.totalTokens])).toEqual([
       ["classifyIntent", "router-fast-v1", 40, 12, 52],
-      ["digestCapture", "main-reasoner-v1", 310, 55, 365]
+      ["digestCapture", "main-reasoner-v1", 310, 55, 365],
+      ["extractProfileUpdates", "router-fast-v1", 40, 12, 52]
     ]);
   });
 
@@ -692,5 +693,355 @@ describe("OpenAI-compatible tiered ModelGateway contract", () => {
         annotations: ["截图"]
       })
     ).rejects.toThrow(/503/);
+  });
+
+  test("routes evaluateAttention, parseReminder, evaluateRelatedCaptures, extractProfileUpdates, and groupBurstMessages to router tier with JSON mode and accurate TokenUsage", async () => {
+    const routerServer = await startMockOpenAIServer((req) => {
+      const messages = req.body.messages as Array<{ role: string; content: string }>;
+      const systemPrompt = messages[0]?.content ?? "";
+
+      if (systemPrompt.includes("Attention Gate")) {
+        return {
+          body: {
+            model: "router-mini-2026",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    shouldNotify: true,
+                    urgency: "high",
+                    reason: "Directly impacts active Kokoro deployment"
+                  })
+                }
+              }
+            ],
+            usage: { prompt_tokens: 90, completion_tokens: 20, total_tokens: 110 }
+          }
+        };
+      }
+
+      if (systemPrompt.includes("reminder")) {
+        const userPayload = JSON.parse(messages[1].content) as { text: string };
+        if (userPayload.text.includes("提醒我们")) {
+          return {
+            body: {
+              model: "router-mini-2026",
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    content: JSON.stringify({
+                      isReminder: false,
+                      reason: "Casual capture mention, not a scheduled reminder request"
+                    })
+                  }
+                }
+              ],
+              usage: { prompt_tokens: 70, completion_tokens: 15, total_tokens: 85 }
+            }
+          };
+        }
+        return {
+          body: {
+            model: "router-mini-2026",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    isReminder: true,
+                    triggerAtIso: "2026-12-14T09:00:00+08:00",
+                    reminderText: "提交周报",
+                    reason: "Explicit Monday 9am reminder"
+                  })
+                }
+              }
+            ],
+            usage: { prompt_tokens: 80, completion_tokens: 22, total_tokens: 102 }
+          }
+        };
+      }
+
+      if (systemPrompt.includes("historical knowledge connection")) {
+        return {
+          body: {
+            model: "router-mini-2026",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    relatedCaptures: [
+                      {
+                        captureId: "cap_hist_1",
+                        relation: "continuation",
+                        reason: "Builds on earlier WAL benchmark notes",
+                        score: 0.88
+                      },
+                      {
+                        captureId: "cap_hallucinated_999",
+                        relation: "related",
+                        reason: "Should be filtered out because not in candidates",
+                        score: 0.5
+                      }
+                    ]
+                  })
+                }
+              }
+            ],
+            usage: { prompt_tokens: 140, completion_tokens: 35, total_tokens: 175 }
+          }
+        };
+      }
+
+      if (systemPrompt.includes("Profile")) {
+        return {
+          body: {
+            model: "router-mini-2026",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    candidates: [
+                      {
+                        field: "interests",
+                        action: "add",
+                        value: "SQLite FTS5",
+                        confidence: 0.91,
+                        reason: "Repeated captures on local FTS5 tuning"
+                      },
+                      {
+                        field: "unknownField",
+                        action: "add",
+                        value: "ignore-me",
+                        confidence: 0.99,
+                        reason: "invalid field"
+                      }
+                    ]
+                  })
+                }
+              }
+            ],
+            usage: { prompt_tokens: 160, completion_tokens: 30, total_tokens: 190 }
+          }
+        };
+      }
+
+      return {
+        body: {
+          model: "router-mini-2026",
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: JSON.stringify({
+                  groups: [
+                    { messageIds: ["m1", "m2"], reason: "Same SQLite topic" },
+                    { messageIds: ["m3"], reason: "Separate Rust async topic" }
+                  ]
+                })
+              }
+            }
+          ],
+          usage: { prompt_tokens: 110, completion_tokens: 28, total_tokens: 138 }
+        }
+      };
+    });
+
+    const mainServer = await startMockOpenAIServer(() => ({
+      status: 500,
+      body: { error: "main endpoint must not receive router-tier calls" }
+    }));
+
+    const gateway = new OpenAIModelGateway({
+      router: {
+        baseUrl: routerServer.baseUrl,
+        apiKey: "router-key",
+        model: "router-mini"
+      },
+      main: {
+        baseUrl: `${mainServer.baseUrl}/v1`,
+        apiKey: "main-key",
+        model: "main-strong"
+      }
+    });
+
+    const attention = await gateway.evaluateAttention({
+      sourceType: "research_result",
+      taskId: "task_1",
+      title: "Critical dependency release",
+      messageText: "Breaking security fix available",
+      highSignal: true
+    });
+    expect(attention).toEqual({
+      data: {
+        shouldNotify: true,
+        urgency: "high",
+        reason: "Directly impacts active Kokoro deployment"
+      },
+      usage: {
+        inputTokens: 90,
+        outputTokens: 20,
+        totalTokens: 110,
+        model: "router-mini-2026"
+      }
+    });
+
+    const reminderHit = await gateway.parseReminder({
+      text: "下周一上午9点提醒我提交周报",
+      nowMs: Date.UTC(2026, 11, 8, 1, 0, 0),
+      timezoneOffsetMinutes: 480,
+      localNowText: "2026-12-08 09:00"
+    });
+    expect(reminderHit).toEqual({
+      data: {
+        isReminder: true,
+        triggerAtMs: Date.parse("2026-12-14T09:00:00+08:00"),
+        reminderText: "提交周报",
+        reason: "Explicit Monday 9am reminder"
+      },
+      usage: {
+        inputTokens: 80,
+        outputTokens: 22,
+        totalTokens: 102,
+        model: "router-mini-2026"
+      }
+    });
+
+    const reminderFalse = await gateway.parseReminder({
+      text: "这篇文章提醒我们要写测试",
+      nowMs: Date.UTC(2026, 11, 8, 1, 0, 0),
+      timezoneOffsetMinutes: 480,
+      localNowText: "2026-12-08 09:00"
+    });
+    expect(reminderFalse.data.isReminder).toBe(false);
+
+    const related = await gateway.evaluateRelatedCaptures({
+      captureId: "cap_curr",
+      title: "SQLite Checkpoint Tuning",
+      summary: "Auto-checkpoint threshold tuning",
+      keyPoints: ["wal_autocheckpoint"],
+      tags: ["sqlite"],
+      annotations: ["对比之前的 benchmark"],
+      candidates: [
+        {
+          captureId: "cap_hist_1",
+          title: "SQLite WAL Benchmark",
+          summary: "Earlier measurements",
+          keyPoints: ["WAL throughput"],
+          tags: ["sqlite"],
+          rawAnnotations: [],
+          score: 0.72,
+          matchedTerms: ["sqlite", "wal"],
+          createdAtMs: 1718000000000
+        }
+      ]
+    });
+    expect(related).toEqual({
+      data: {
+        relatedCaptures: [
+          {
+            captureId: "cap_hist_1",
+            title: "SQLite WAL Benchmark",
+            relation: "continuation",
+            reason: "Builds on earlier WAL benchmark notes",
+            score: 0.88,
+            createdAtMs: 1718000000000
+          }
+        ]
+      },
+      usage: {
+        inputTokens: 140,
+        outputTokens: 35,
+        totalTokens: 175,
+        model: "router-mini-2026"
+      }
+    });
+
+    const profileUpdates = await gateway.extractProfileUpdates({
+      captureId: "cap_curr",
+      rawText: "SQLite FTS5 trigram benchmarks",
+      annotations: ["最近重点看 FTS5"],
+      title: "FTS5 Trigram",
+      summary: "CJK substring matching",
+      tags: ["sqlite", "fts5"],
+      currentProfile: {
+        interests: [],
+        activeProjects: ["Kokoro"],
+        summaryStylePreferences: [],
+        quietHours: { start: "23:00", end: "08:30" },
+        dailyInterruptBudget: 2,
+        changeLog: []
+      },
+      recentCaptures: []
+    });
+    expect(profileUpdates).toEqual({
+      data: {
+        candidates: [
+          {
+            field: "interests",
+            action: "add",
+            value: "SQLite FTS5",
+            confidence: 0.91,
+            reason: "Repeated captures on local FTS5 tuning"
+          }
+        ]
+      },
+      usage: {
+        inputTokens: 160,
+        outputTokens: 30,
+        totalTokens: 190,
+        model: "router-mini-2026"
+      }
+    });
+
+    const burstGroups = await gateway.groupBurstMessages({
+      messages: [
+        {
+          messageId: "m1",
+          text: "https://sqlite.org/wal.html",
+          hasLinks: true,
+          hasAttachments: false,
+          timestampMs: 1718000000000
+        },
+        {
+          messageId: "m2",
+          text: "这个 WAL 文档很清楚",
+          hasLinks: false,
+          hasAttachments: false,
+          timestampMs: 1718000005000
+        },
+        {
+          messageId: "m3",
+          text: "https://tokio.rs/async-drop 另外关注下 Rust async",
+          hasLinks: true,
+          hasAttachments: false,
+          timestampMs: 1718000010000
+        }
+      ]
+    });
+    expect(burstGroups).toEqual({
+      data: {
+        groups: [
+          { messageIds: ["m1", "m2"], reason: "Same SQLite topic" },
+          { messageIds: ["m3"], reason: "Separate Rust async topic" }
+        ]
+      },
+      usage: {
+        inputTokens: 110,
+        outputTokens: 28,
+        totalTokens: 138,
+        model: "router-mini-2026"
+      }
+    });
+
+    expect(mainServer.requests).toHaveLength(0);
+    expect(routerServer.requests).toHaveLength(6);
+    for (const req of routerServer.requests) {
+      expect(req.authorization).toBe("Bearer router-key");
+      expect(req.body.response_format).toEqual({ type: "json_object" });
+    }
   });
 });

@@ -1,3 +1,7 @@
+import {
+  formatTimestampLabel,
+  isBilibiliVideoUrl
+} from "../../domain/formatters.js";
 import type {
   BilibiliComment,
   BilibiliSubtitleTrack,
@@ -5,7 +9,7 @@ import type {
   SubtitleCue
 } from "../../ports/external-tools.js";
 
-const BILIBILI_VIDEO_PATH_REGEX = /^\/video\/(?:BV[0-9A-Za-z]+|av\d+)/i;
+export { formatTimestampLabel, isBilibiliVideoUrl };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -30,43 +34,6 @@ function toFiniteNumber(value: unknown): number | undefined {
     }
   }
   return undefined;
-}
-
-/** Checks whether a URL points to a supported Bilibili video or b23.tv short link. */
-export function isBilibiliVideoUrl(rawUrl: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    return false;
-  }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return false;
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (host === "b23.tv" || host.endsWith(".b23.tv")) {
-    return parsed.pathname.replace(/^\/+/, "").length > 0;
-  }
-
-  if (host === "bilibili.com" || host.endsWith(".bilibili.com")) {
-    return BILIBILI_VIDEO_PATH_REGEX.test(parsed.pathname);
-  }
-
-  return false;
-}
-
-/** Formats seconds into MM:SS or HH:MM:SS without outer brackets. */
-export function formatTimestampLabel(seconds: number): string {
-  const total = Math.max(0, Math.floor(seconds));
-  const hours = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  if (hours > 0) {
-    return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-  }
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 function parseTimestampToSeconds(raw: string): number | undefined {

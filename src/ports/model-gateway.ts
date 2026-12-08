@@ -41,6 +41,27 @@ export interface IntentClassificationResult {
   reason: string;
 }
 
+export interface BurstGroupingMessageInput {
+  messageId: string;
+  text: string;
+  hasLinks: boolean;
+  hasAttachments: boolean;
+  timestampMs: number;
+}
+
+export interface GroupBurstMessagesInput {
+  messages: BurstGroupingMessageInput[];
+}
+
+export interface BurstMessageGroup {
+  messageIds: string[];
+  reason?: string;
+}
+
+export interface GroupBurstMessagesResult {
+  groups: BurstMessageGroup[];
+}
+
 export interface DigestCaptureInput {
   captureId: string;
   rawText: string;
@@ -367,6 +388,9 @@ export interface ModelGateway {
   classifyIntent(
     input: IntentClassificationInput
   ): Promise<ModelResponse<IntentClassificationResult>>;
+  groupBurstMessages?(
+    input: GroupBurstMessagesInput
+  ): Promise<ModelResponse<GroupBurstMessagesResult>>;
   digestCapture(
     input: DigestCaptureInput
   ): Promise<ModelResponse<DigestCaptureResult>>;

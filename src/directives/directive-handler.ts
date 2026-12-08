@@ -1,8 +1,13 @@
+import { formatDeferredSourceLabel } from "../digest/digest-formatter.js";
+import { toChannelReplyTarget } from "../domain/channel-target.js";
 import type {
   CaptureRecord,
   ChannelInboundMessage,
   ChannelTarget,
-  DigestEntryPayload
+  DigestDeferredSnapshotItem,
+  DigestEntryPayload,
+  DigestSnapshot,
+  DigestSnapshotItem
 } from "../domain/types.js";
 import type { ChannelPort } from "../ports/channel.js";
 import type { Clock } from "../ports/clock.js";
@@ -142,29 +147,93 @@ export function parseDigestItemDirective(
   };
 }
 
-function toReplyTarget(message: ChannelInboundMessage): ChannelTarget {
-  return {
-    channelId: message.channelId,
-    conversationType: message.conversationType,
-    conversationId: message.conversationId,
-    recipientId: message.senderId
-  };
-}
-
-function formatIndexRange(entries: DigestEntryPayload[]): string {
-  if (entries.length === 0) {
+function formatIndexRange(indices: number[]): string {
+  if (indices.length === 0) {
     return "无";
   }
-  if (entries.length === 1) {
-    return `#${entries[0].index}`;
+  if (indices.length === 1) {
+    return `#${indices[0]}`;
   }
-  const indices = entries.map((e) => e.index);
   const min = indices[0];
   const max = indices[indices.length - 1];
-  if (max - min + 1 === entries.length) {
+  if (max - min + 1 === indices.length) {
     return `#${min}–#${max}`;
   }
   return indices.map((i) => `#${i}`).join("、");
+}
+
+function readMetadataStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+}
+
+function extractUrlsFromText(text: string | undefined): string[] {
+  if (!text) {
+    return [];
+  }
+  const matches = text.match(URL_REGEX) ?? [];
+  URL_REGEX.lastIndex = 0;
+  return matches.map((u) => u.replace(/[.,;!?，。！？；：）】》]+$/, ""));
+}
+
+function collectDeferredTaskLinks(
+  item: DigestDeferredSnapshotItem,
+  metadata: Record<string, unknown> | undefined,
+  resultText: string | undefined
+): string[] {
+  const seen = new Set<string>();
+  const addUrl = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed) {
+      seen.add(trimmed);
+    }
+  };
+
+  if (metadata && Array.isArray(metadata.sources)) {
+    for (const src of metadata.sources) {
+      if (src && typeof src === "object" && typeof (src as { url?: unknown }).url === "string") {
+        addUrl((src as { url: string }).url);
+      }
+    }
+  }
+  if (metadata) {
+    for (const seed of readMetadataStringArray(metadata.seedLinks)) {
+      addUrl(seed);
+    }
+  }
+  for (const url of extractUrlsFromText(item.payloadText)) {
+    addUrl(url);
+  }
+  for (const url of extractUrlsFromText(resultText)) {
+    addUrl(url);
+  }
+  return [...seen];
+}
+
+function formatDeferredDetailBlock(
+  item: DigestDeferredSnapshotItem,
+  title: string,
+  links: string[],
+  resultText: string | undefined
+): string {
+  const label = formatDeferredSourceLabel(item.sourceType);
+  const lines: string[] = [
+    `#${item.index} [${label}] ${title}`,
+    `摘要：${item.summary}`
+  ];
+  const fullBody = resultText?.trim() || item.payloadText.trim();
+  if (fullBody && fullBody !== item.summary.trim()) {
+    lines.push(`详情：\n${fullBody}`);
+  }
+  if (links.length > 0) {
+    lines.push(`参考链接：${links.join(" | ")}`);
+  }
+  if (item.reason.trim()) {
+    lines.push(`转入原因：${item.reason.trim()}`);
+  }
+  return lines.join("\n");
 }
 
 function formatCaptureDetailBlock(
@@ -315,7 +384,7 @@ export class DirectiveHandler {
       return;
     }
 
-    const target = toReplyTarget(sourceMessage);
+    const target = toChannelReplyTarget(sourceMessage);
 
     // 1. Profile edit directive
     const profileEditResult = this.profileStore.applyDirectiveEdit(directiveText);
@@ -418,7 +487,12 @@ export class DirectiveHandler {
       conversationId: sourceMessage.conversationId
     });
 
-    if (!snapshot || snapshot.entries.length === 0) {
+    const snapshotItems: DigestSnapshotItem[] =
+      snapshot?.items ??
+      snapshot?.entries.map((entry) => ({ kind: "capture" as const, ...entry })) ??
+      [];
+
+    if (!snapshot || snapshotItems.length === 0) {
       await this.channel.sendText(
         target,
         "目前还没有可用的 Digest 编号快照，请先发送「看看」或「今天攒了啥」拉取一次 Digest 后，再使用 #1、#2 等编号追问。"
@@ -426,16 +500,29 @@ export class DirectiveHandler {
       return;
     }
 
-    const entry = snapshot.entries.find((e) => e.index === parsed.index);
-    if (!entry) {
-      const rangeLabel = formatIndexRange(snapshot.entries);
+    const matchedItem = snapshotItems.find((item) => item.index === parsed.index);
+    if (!matchedItem) {
+      const rangeLabel = formatIndexRange(snapshotItems.map((item) => item.index));
       await this.channel.sendText(
         target,
-        `当前最近一次 Digest 共有 ${snapshot.entries.length} 条（编号 ${rangeLabel}），没有找到 #${parsed.index}。请检查编号后重试，或发送「看看」拉取最新 Digest。`
+        `当前最近一次 Digest 共有 ${snapshotItems.length} 条（编号 ${rangeLabel}），没有找到 #${parsed.index}。请检查编号后重试，或发送「看看」拉取最新 Digest。`
       );
       return;
     }
 
+    if (matchedItem.kind === "deferred_notification") {
+      await this.handleDeferredDigestItemDirective(
+        sourceMessage,
+        target,
+        directiveText,
+        parsed,
+        snapshot,
+        matchedItem
+      );
+      return;
+    }
+
+    const entry: DigestEntryPayload = matchedItem;
     const capture = this.db.getCaptureById(entry.captureId);
 
     if (parsed.mode === "research" && this.researchRunner) {
@@ -458,51 +545,14 @@ export class DirectiveHandler {
         return;
       }
 
-      const visionResult = await this.captureDigestor.redigestCaptureWithVision(
-        capture.id,
+      await this.handleDigestItemDirectiveVisual(
+        target,
+        entry.index,
+        entry.title ?? capture.id,
+        entry.summary,
+        capture,
         parsed.instruction
       );
-      if (!visionResult || this.isStopped()) {
-        return;
-      }
-
-      if (visionResult.status === "updated") {
-        const updated = visionResult.capture;
-        const links = updated.originalLinks.map((l) => l.url);
-        const lines: string[] = [
-          `已按画面重新核实 #${entry.index}「${updated.title ?? entry.title ?? updated.id}」：`
-        ];
-        if (updated.summary) {
-          lines.push(`更新结论：${updated.summary}`);
-        }
-        if (visionResult.visualFindings.length > 0) {
-          lines.push(
-            `画面发现：\n${visionResult.visualFindings.map((f) => `- ${f}`).join("\n")}`
-          );
-        }
-        if (updated.keyPoints.length > 0) {
-          lines.push(
-            `核心要点：\n${updated.keyPoints.map((p) => `- ${p}`).join("\n")}`
-          );
-        }
-        lines.push(`原链：${links.length > 0 ? links.join(" | ") : "无"}`);
-        if (updated.rawAnnotations.length > 0) {
-          lines.push(`原始批注：${updated.rawAnnotations.join(" / ")}`);
-        }
-        await this.channel.sendText(target, lines.join("\n"));
-        return;
-      }
-
-      const title = capture.title ?? entry.title ?? capture.id;
-      const reason = visionResult.errorReason ?? "未能获取有效画面信息";
-      const lines = [
-        `无法按画面重新核实 #${entry.index}「${title}」：${reason}。`,
-        "当前仍保留原有文字摘要，未编造任何画面信息。"
-      ];
-      if (capture.summary ?? entry.summary) {
-        lines.push(`现有摘要：${capture.summary ?? entry.summary}`);
-      }
-      await this.channel.sendText(target, lines.join("\n"));
       return;
     }
 
@@ -580,5 +630,166 @@ export class DirectiveHandler {
     }
 
     await this.channel.sendText(target, replyText);
+  }
+
+  private async handleDeferredDigestItemDirective(
+    sourceMessage: ChannelInboundMessage,
+    target: ChannelTarget,
+    directiveText: string,
+    parsed: ParsedDigestItemDirective,
+    snapshot: DigestSnapshot,
+    item: DigestDeferredSnapshotItem
+  ): Promise<void> {
+    const task = item.taskId ? this.db.getTaskById(item.taskId) : undefined;
+    const meta = task?.metadata;
+    const linkedCaptureId =
+      typeof meta?.captureId === "string" && meta.captureId.trim().length > 0
+        ? meta.captureId.trim()
+        : undefined;
+    const linkedCapture = linkedCaptureId
+      ? this.db.getCaptureById(linkedCaptureId)
+      : undefined;
+    const title = task?.title ?? item.title ?? task?.id ?? item.deferredNotificationId;
+    const links = collectDeferredTaskLinks(item, meta, task?.resultText);
+    const keyFindings = readMetadataStringArray(meta?.keyFindings);
+
+    if (parsed.mode === "research" && this.researchRunner) {
+      await this.researchRunner.startResearch({
+        sourceMessage,
+        target,
+        query: parsed.instruction,
+        capture: linkedCapture,
+        sourceTaskId: task?.id,
+        digestContext: {
+          index: item.index,
+          captureId: linkedCapture?.id ?? task?.id ?? item.deferredNotificationId,
+          title,
+          summary: item.summary,
+          originalLinks: links,
+          rawAnnotations: [item.payloadText],
+          keyPoints: keyFindings
+        }
+      });
+      return;
+    }
+
+    if (parsed.mode === "visual_reinspect") {
+      if (linkedCapture) {
+        await this.handleDigestItemDirectiveVisual(
+          target,
+          item.index,
+          title,
+          item.summary,
+          linkedCapture,
+          parsed.instruction
+        );
+        return;
+      }
+      await this.channel.sendText(
+        target,
+        `#${item.index} 对应的是后台 Task 结果（「${title}」），不包含可按画面重检的本地视频或图片附件。`
+      );
+      return;
+    }
+
+    const detailBlock = formatDeferredDetailBlock(item, title, links, task?.resultText);
+    const profileContext = formatProfileContext(this.profileStore.load());
+    let replyText = "";
+    try {
+      const response = await this.modelGateway.replyDirective({
+        text: directiveText,
+        channelId: sourceMessage.channelId,
+        conversationId: sourceMessage.conversationId,
+        recentDigestEntries: snapshot.entries,
+        targetCapture: linkedCapture,
+        archiveHints: [detailBlock],
+        profileContext
+      });
+      if (this.isStopped()) {
+        return;
+      }
+      this.db.recordUsage(
+        "replyDirective",
+        response.usage,
+        this.clock.now().getTime()
+      );
+      replyText = response.data.replyText;
+    } catch {
+      if (this.isStopped()) {
+        return;
+      }
+      await this.channel.sendText(target, detailBlock);
+      return;
+    }
+
+    const expectedSnippets = [
+      title,
+      ...keyFindings.slice(0, 1),
+      ...(item.summary ? [item.summary.slice(0, 40)] : [])
+    ];
+    const hasIndexRef = replyText.includes(`#${item.index}`);
+    if (
+      !hasIndexRef ||
+      !responseHasProvenance(replyText, links, [], expectedSnippets)
+    ) {
+      replyText = `${replyText}\n\n${detailBlock}`;
+    }
+
+    await this.channel.sendText(target, replyText);
+  }
+
+  private async handleDigestItemDirectiveVisual(
+    target: ChannelTarget,
+    index: number,
+    fallbackTitle: string,
+    fallbackSummary: string | undefined,
+    capture: CaptureRecord,
+    instruction: string
+  ): Promise<void> {
+    const visionResult = await this.captureDigestor.redigestCaptureWithVision(
+      capture.id,
+      instruction
+    );
+    if (!visionResult || this.isStopped()) {
+      return;
+    }
+    if (visionResult.status === "updated") {
+      const updated = visionResult.capture;
+      const links = updated.originalLinks.map((l) => l.url);
+      const lines: string[] = [
+        `已按画面重新核实 #${index}「${updated.title ?? fallbackTitle}」：`
+      ];
+      if (updated.summary) {
+        lines.push(`更新结论：${updated.summary}`);
+      }
+      if (visionResult.visualFindings.length > 0) {
+        lines.push(
+          `画面发现：\n${visionResult.visualFindings.map((f) => `- ${f}`).join("\n")}`
+        );
+      }
+      if (updated.keyPoints.length > 0) {
+        lines.push(
+          `核心要点：\n${updated.keyPoints.map((p) => `- ${p}`).join("\n")}`
+        );
+      }
+      lines.push(`原链：${links.length > 0 ? links.join(" | ") : "无"}`);
+      if (updated.rawAnnotations.length > 0) {
+        lines.push(`原始批注：${updated.rawAnnotations.join(" / ")}`);
+      }
+      await this.channel.sendText(target, lines.join("\n"));
+      return;
+    }
+
+    const title = capture.title ?? fallbackTitle;
+    const reason = visionResult.errorReason ?? "未能获取有效画面信息";
+    const lines = [
+      `无法按画面重新核实 #${index}「${title}」：${reason}。`,
+      "当前仍保留原有文字摘要，未编造任何画面信息。"
+    ];
+    const existingSummary = capture.summary ?? fallbackSummary;
+    if (existingSummary) {
+      lines.push(`现有摘要：${existingSummary}`);
+    }
+    await this.channel.sendText(target, lines.join("\n"));
   }
 }

@@ -655,4 +655,99 @@ describe("Kokoro Capture and Digest behavior", () => {
 
     await runtime2.stop();
   });
+
+  test("splits semantically distinct burst messages within the debounce window via optional groupBurstMessages while keeping replyToMessageId chains attached and falling back gracefully on error", async () => {
+    const dataDir = createTempDataDir();
+    const clock = new VirtualClock();
+    const channel = new FakeChannelPort(clock);
+    const modelGateway = new FakeModelGateway();
+    const externalTools = new FakeExternalToolsPort();
+
+    let shouldThrowGrouping = false;
+    modelGateway.onGroupBurstMessages = async () => {
+      if (shouldThrowGrouping) {
+        throw new Error("router timeout");
+      }
+      return {
+        groups: [
+          { messageIds: ["b1", "b2"], reason: "SQLite WAL topic" },
+          // Even if model misplaces b4 (which quotes b1), replyToMessageId keeps b4 attached to b1!
+          { messageIds: ["b3", "b4"], reason: "Rust async topic" }
+        ]
+      };
+    };
+
+    const runtime = registerRuntime(
+      createKokoroRuntime(
+        { channel, modelGateway, externalTools, clock },
+        { ownerIds: ["owner-1"], dataDir, debounceMs: 45_000 }
+      )
+    );
+
+    await runtime.start();
+
+    await channel.emitInbound({
+      messageId: "b1",
+      text: "https://example.com/sqlite-wal"
+    });
+    await clock.advanceByAsync(10_000);
+    await channel.emitInbound({
+      messageId: "b2",
+      text: "WAL 并发参数整理一下"
+    });
+    await clock.advanceByAsync(10_000);
+    await channel.emitInbound({
+      messageId: "b3",
+      text: "https://example.com/rust-async-drop"
+    });
+    await clock.advanceByAsync(10_000);
+    await channel.emitInbound({
+      messageId: "b4",
+      replyToMessageId: "b1",
+      text: "再补充一个 checkpoint 笔记"
+    });
+
+    await clock.advanceByAsync(45_000);
+    await runtime.whenIdle();
+
+    expect(modelGateway.groupBurstCalls).toHaveLength(1);
+    expect(runtime.getDailyTokenSpend().byOperation.groupBurstMessages?.totalTokens).toBe(30);
+    expect(runtime.getDailyTokenSpend().byTier.router?.totalTokens).toBeGreaterThanOrEqual(30);
+
+    const filesAfterSplit = listMarkdownFiles(dataDir);
+    expect(filesAfterSplit).toHaveLength(2);
+    const mdContents = filesAfterSplit.map((f) => readFileSync(f, "utf8"));
+    const sqliteMd = mdContents.find((c) => c.includes("https://example.com/sqlite-wal"));
+    const rustMd = mdContents.find((c) => c.includes("https://example.com/rust-async-drop"));
+    expect(sqliteMd).toBeDefined();
+    expect(rustMd).toBeDefined();
+    expect(sqliteMd).toContain("WAL 并发参数整理一下");
+    expect(sqliteMd).toContain("再补充一个 checkpoint 笔记");
+    expect(sqliteMd).not.toContain("https://example.com/rust-async-drop");
+    expect(rustMd).not.toContain("再补充一个 checkpoint 笔记");
+
+    // Fallback gracefully when groupBurstMessages throws -> merges burst window as 1 Capture
+    shouldThrowGrouping = true;
+    await clock.advanceByAsync(60_000);
+    await channel.emitInbound({
+      messageId: "fb-1",
+      text: "https://example.com/fallback-link"
+    });
+    await clock.advanceByAsync(5_000);
+    await channel.emitInbound({
+      messageId: "fb-2",
+      text: "降级合并后的批注"
+    });
+    await clock.advanceByAsync(45_000);
+    await runtime.whenIdle();
+
+    const filesAfterFallback = listMarkdownFiles(dataDir);
+    expect(filesAfterFallback).toHaveLength(3);
+    const mergedMd = filesAfterFallback
+      .map((f) => readFileSync(f, "utf8"))
+      .find((c) => c.includes("https://example.com/fallback-link"));
+    expect(mergedMd).toContain("降级合并后的批注");
+
+    await runtime.stop();
+  });
 });

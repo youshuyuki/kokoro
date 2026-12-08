@@ -1,17 +1,30 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { splitTranscriptIntoChunks } from "../../domain/formatters.js";
 import type {
   AnalyzeImageInput,
   AnalyzeImageResult,
+  BurstMessageGroup,
   DigestCaptureInput,
   DigestCaptureResult,
+  EvaluateAttentionInput,
+  EvaluateAttentionResult,
+  EvaluateRelatedCapturesInput,
+  EvaluateRelatedCapturesResult,
+  ExtractProfileUpdatesInput,
+  ExtractProfileUpdatesResult,
+  GroupBurstMessagesInput,
+  GroupBurstMessagesResult,
   IntentClassificationInput,
   IntentClassificationResult,
   ModelGateway,
   ModelResponse,
+  ParseReminderInput,
+  ParseReminderResult,
   PlanResearchStepInput,
   PlanResearchStepResult,
   PodcastChapterItem,
+  ProfileUpdateCandidate,
   ReplyDirectiveInput,
   ReplyDirectiveResult,
   ResearchSourceRef,
@@ -131,47 +144,7 @@ export function resolveAudioTranscriptionsUrl(baseUrl: string): string {
   return `${trimmed}/v1/audio/transcriptions`;
 }
 
-/** Splits a transcript along line boundaries into bounded chunks for Map-Reduce summarization. */
-export function splitTranscriptIntoChunks(
-  transcript: string,
-  maxChunkChars = 6000
-): string[] {
-  const normalized = transcript.trim();
-  if (!normalized) {
-    return [];
-  }
-  const limit = Math.max(500, maxChunkChars);
-  if (normalized.length <= limit) {
-    return [normalized];
-  }
-
-  const lines = normalized.split(/\r?\n/);
-  const chunks: string[] = [];
-  let current = "";
-
-  for (const line of lines) {
-    if (current.length > 0 && current.length + 1 + line.length > limit) {
-      chunks.push(current);
-      current = "";
-    }
-    if (line.length > limit) {
-      if (current.length > 0) {
-        chunks.push(current);
-        current = "";
-      }
-      for (let offset = 0; offset < line.length; offset += limit) {
-        chunks.push(line.slice(offset, offset + limit));
-      }
-      continue;
-    }
-    current = current.length > 0 ? `${current}\n${line}` : line;
-  }
-
-  if (current.length > 0) {
-    chunks.push(current);
-  }
-  return chunks;
-}
+export { splitTranscriptIntoChunks };
 
 function normalizeStartTimeLabel(raw: unknown): string | undefined {
   if (typeof raw !== "string") {
@@ -505,6 +478,314 @@ export class OpenAIModelGateway implements ModelGateway {
         const confidence = Math.max(0, Math.min(1, rawConfidence));
         const reason = typeof parsed.reason === "string" ? parsed.reason : "";
         return { intent, confidence, reason };
+      }
+    });
+  }
+
+  async groupBurstMessages(
+    input: GroupBurstMessagesInput
+  ): Promise<ModelResponse<GroupBurstMessagesResult>> {
+    const validIds = new Set(input.messages.map((m) => m.messageId));
+    const messages: OpenAIChatMessage[] = [
+      {
+        role: "system",
+        content: [
+          "You are Kokoro's semantic burst grouper.",
+          "Given consecutive private messages sent within one debounce window, group messages that belong to the same topic, link+annotation, or shared thought together, and split unrelated topics into separate groups in original chronological order.",
+          'Respond strictly as a JSON object: {"groups":[{"messageIds":["..."],"reason":"optional"}]}.'
+        ].join(" ")
+      },
+      {
+        role: "user",
+        content: JSON.stringify({ messages: input.messages })
+      }
+    ];
+
+    return this.completeJson<GroupBurstMessagesResult>("router", messages, {
+      temperature: 0,
+      parse: (parsed) => {
+        const rawGroups = Array.isArray(parsed.groups) ? parsed.groups : [];
+        const seen = new Set<string>();
+        const groups: BurstMessageGroup[] = [];
+
+        for (const item of rawGroups) {
+          if (!isRecord(item) || !Array.isArray(item.messageIds)) {
+            continue;
+          }
+          const messageIds: string[] = [];
+          for (const rawId of item.messageIds) {
+            if (typeof rawId !== "string") {
+              continue;
+            }
+            const id = rawId.trim();
+            if (!id || !validIds.has(id) || seen.has(id)) {
+              continue;
+            }
+            seen.add(id);
+            messageIds.push(id);
+          }
+          if (messageIds.length === 0) {
+            continue;
+          }
+          const reason =
+            typeof item.reason === "string" && item.reason.trim().length > 0
+              ? item.reason.trim()
+              : undefined;
+          groups.push(reason ? { messageIds, reason } : { messageIds });
+        }
+
+        return { groups };
+      }
+    });
+  }
+
+  async evaluateAttention(
+    input: EvaluateAttentionInput
+  ): Promise<ModelResponse<EvaluateAttentionResult>> {
+    const messages: OpenAIChatMessage[] = [
+      {
+        role: "system",
+        content: [
+          "You are Kokoro's quiet-by-default Attention Gate evaluator.",
+          "Decide whether an autonomous background result should immediately interrupt the Owner or be silently deferred to the next Digest.",
+          "Prefer shouldNotify=false for routine research summaries; return shouldNotify=true only when requiresOwnerDecision is true or the result is urgent and directly impacts the Owner's active projects or explicit alerts.",
+          'Respond strictly as a JSON object: {"shouldNotify":true|false,"urgency":"low"|"normal"|"high","reason":"..."}.'
+        ].join(" ")
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          sourceType: input.sourceType,
+          taskId: input.taskId,
+          title: input.title,
+          messageText: input.messageText,
+          highSignal: input.highSignal,
+          requiresOwnerDecision: input.requiresOwnerDecision,
+          profileContext: input.profileContext
+        })
+      }
+    ];
+
+    return this.completeJson<EvaluateAttentionResult>("router", messages, {
+      temperature: 0,
+      parse: (parsed) => {
+        const shouldNotify =
+          typeof parsed.shouldNotify === "boolean"
+            ? parsed.shouldNotify
+            : Boolean(input.requiresOwnerDecision || input.highSignal);
+        const rawUrgency = parsed.urgency;
+        const urgency: EvaluateAttentionResult["urgency"] =
+          rawUrgency === "low" || rawUrgency === "normal" || rawUrgency === "high"
+            ? rawUrgency
+            : shouldNotify
+              ? "high"
+              : "low";
+        const reason =
+          typeof parsed.reason === "string" ? parsed.reason.trim() : "";
+        return { shouldNotify, urgency, reason };
+      }
+    });
+  }
+
+  async parseReminder(
+    input: ParseReminderInput
+  ): Promise<ModelResponse<ParseReminderResult>> {
+    const messages: OpenAIChatMessage[] = [
+      {
+        role: "system",
+        content: [
+          "You are Kokoro's natural-language reminder parser.",
+          "Determine whether the Owner's input is an explicit request to schedule a timed reminder (as opposed to a casual Capture note merely mentioning the word remind/提醒).",
+          "Use localNowText and timezoneOffsetMinutes to resolve weekdays, relative times, and calendar dates accurately.",
+          'Respond strictly as a JSON object: {"isReminder":true|false,"triggerAtIso":"optional ISO-8601 datetime with offset","triggerAtMs":optional epoch ms,"reminderText":"optional reminder body","reason":"optional reason"}.'
+        ].join(" ")
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          text: input.text,
+          nowMs: input.nowMs,
+          timezoneOffsetMinutes: input.timezoneOffsetMinutes,
+          localNowText: input.localNowText
+        })
+      }
+    ];
+
+    return this.completeJson<ParseReminderResult>("router", messages, {
+      temperature: 0,
+      parse: (parsed) => {
+        const isReminder = Boolean(parsed.isReminder);
+        let triggerAtMs: number | undefined;
+        if (
+          typeof parsed.triggerAtMs === "number" &&
+          Number.isFinite(parsed.triggerAtMs) &&
+          parsed.triggerAtMs > 0
+        ) {
+          triggerAtMs = Math.round(parsed.triggerAtMs);
+        } else if (
+          typeof parsed.triggerAtIso === "string" &&
+          parsed.triggerAtIso.trim().length > 0
+        ) {
+          const parsedMs = Date.parse(parsed.triggerAtIso.trim());
+          if (Number.isFinite(parsedMs)) {
+            triggerAtMs = parsedMs;
+          }
+        }
+        const reminderText =
+          typeof parsed.reminderText === "string" &&
+          parsed.reminderText.trim().length > 0
+            ? parsed.reminderText.trim()
+            : undefined;
+        const reason =
+          typeof parsed.reason === "string" && parsed.reason.trim().length > 0
+            ? parsed.reason.trim()
+            : undefined;
+
+        return {
+          isReminder,
+          ...(triggerAtMs !== undefined ? { triggerAtMs } : {}),
+          ...(reminderText ? { reminderText } : {}),
+          ...(reason ? { reason } : {})
+        };
+      }
+    });
+  }
+
+  async evaluateRelatedCaptures(
+    input: EvaluateRelatedCapturesInput
+  ): Promise<ModelResponse<EvaluateRelatedCapturesResult>> {
+    const candidateMap = new Map(
+      input.candidates.map((candidate) => [candidate.captureId, candidate])
+    );
+    const messages: OpenAIChatMessage[] = [
+      {
+        role: "system",
+        content: [
+          "You are Kokoro's historical knowledge connection evaluator.",
+          "Compare the current Capture with historical candidates and select only genuinely related items (up to 3), classifying each relation as 'related', 'contradiction', or 'continuation' with a concise reason.",
+          "Only use captureId values present in candidates.",
+          'Respond strictly as a JSON object: {"relatedCaptures":[{"captureId":"...","relation":"related"|"contradiction"|"continuation","reason":"...","score":0.0-1.0}]}.'
+        ].join(" ")
+      },
+      {
+        role: "user",
+        content: JSON.stringify(input)
+      }
+    ];
+
+    return this.completeJson<EvaluateRelatedCapturesResult>("router", messages, {
+      temperature: 0,
+      parse: (parsed) => {
+        const rawItems = Array.isArray(parsed.relatedCaptures)
+          ? parsed.relatedCaptures
+          : [];
+        const seen = new Set<string>();
+        const relatedCaptures: EvaluateRelatedCapturesResult["relatedCaptures"] = [];
+
+        for (const item of rawItems) {
+          if (!isRecord(item) || typeof item.captureId !== "string") {
+            continue;
+          }
+          const captureId = item.captureId.trim();
+          const candidate = candidateMap.get(captureId);
+          if (!candidate || seen.has(captureId)) {
+            continue;
+          }
+          seen.add(captureId);
+
+          const rawRelation = item.relation;
+          const relation =
+            rawRelation === "contradiction" ||
+            rawRelation === "continuation" ||
+            rawRelation === "related"
+              ? rawRelation
+              : "related";
+          const reason =
+            typeof item.reason === "string" && item.reason.trim().length > 0
+              ? item.reason.trim()
+              : "与当前关注主题存在关联";
+          const rawScore = toFiniteNumber(item.score, candidate.score);
+          const score = Math.max(0, Math.min(1, rawScore));
+
+          relatedCaptures.push({
+            captureId,
+            ...(candidate.title ? { title: candidate.title } : {}),
+            relation,
+            reason,
+            score,
+            createdAtMs: candidate.createdAtMs
+          });
+          if (relatedCaptures.length >= 3) {
+            break;
+          }
+        }
+
+        return { relatedCaptures };
+      }
+    });
+  }
+
+  async extractProfileUpdates(
+    input: ExtractProfileUpdatesInput
+  ): Promise<ModelResponse<ExtractProfileUpdatesResult>> {
+    const messages: OpenAIChatMessage[] = [
+      {
+        role: "system",
+        content: [
+          "You are Kokoro's cautious Profile update extractor.",
+          "Identify only enduring, recurring Owner interests, activeProjects, or summaryStylePreferences evidenced across the current Capture and recentCaptures, avoiding one-off passing links or duplicates already in currentProfile.",
+          'Respond strictly as a JSON object: {"candidates":[{"field":"interests"|"activeProjects"|"summaryStylePreferences","action":"add","value":"...","confidence":0.0-1.0,"reason":"..."}]}.'
+        ].join(" ")
+      },
+      {
+        role: "user",
+        content: JSON.stringify(input)
+      }
+    ];
+
+    return this.completeJson<ExtractProfileUpdatesResult>("router", messages, {
+      temperature: 0,
+      parse: (parsed) => {
+        const rawList = Array.isArray(parsed.candidates) ? parsed.candidates : [];
+        const candidates: ProfileUpdateCandidate[] = [];
+
+        for (const item of rawList) {
+          if (!isRecord(item)) {
+            continue;
+          }
+          const field = item.field;
+          if (
+            field !== "interests" &&
+            field !== "activeProjects" &&
+            field !== "summaryStylePreferences"
+          ) {
+            continue;
+          }
+          const action = item.action === undefined || item.action === "add" ? "add" : undefined;
+          if (!action) {
+            continue;
+          }
+          const value = typeof item.value === "string" ? item.value.trim() : "";
+          if (!value) {
+            continue;
+          }
+          const rawConfidence = toFiniteNumber(item.confidence, 0);
+          const confidence = Math.max(0, Math.min(1, rawConfidence));
+          const reason =
+            typeof item.reason === "string" && item.reason.trim().length > 0
+              ? item.reason.trim()
+              : "Derived from repeated capture focus";
+
+          candidates.push({
+            field,
+            action,
+            value,
+            confidence,
+            reason
+          });
+        }
+
+        return { candidates };
       }
     });
   }

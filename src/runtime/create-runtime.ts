@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { AttentionGate } from "../attention/attention-gate.js";
+import { toChannelReplyTarget } from "../domain/channel-target.js";
 import type {
   AttentionGateDecision,
   AttentionGateLogRecord,
@@ -28,7 +29,7 @@ import { ImageExtractor } from "../extractors/image-extractor.js";
 import { QqForwardExtractor } from "../extractors/qq-forward-extractor.js";
 import { ExtractorRegistry } from "../extractors/registry.js";
 import { WebPageExtractor } from "../extractors/web-page-extractor.js";
-import { CaptureDigestor } from "../pipeline/capture-digestor.js";
+import { CaptureDigestor, extractLinksFromMessage } from "../pipeline/capture-digestor.js";
 import { InboundAggregator } from "../pipeline/inbound-aggregator.js";
 import { IntentRouter } from "../pipeline/intent-router.js";
 import { ReminderService } from "../tasks/reminder-service.js";
@@ -52,14 +53,36 @@ const DEFAULT_DEBOUNCE_MS = 45_000;
 
 interface PartitionedCaptureBatch {
   appendGroups: Map<string, ChannelInboundMessage[]>;
-  newCaptureMessages: ChannelInboundMessage[];
+  newCaptureGroups: ChannelInboundMessage[][];
 }
 
-function partitionCaptureBatch(
+function resolveInBatchRootId(
+  message: ChannelInboundMessage,
+  candidateById: Map<string, ChannelInboundMessage>
+): string {
+  let current = message;
+  const visited = new Set<string>([current.messageId]);
+  while (current.replyToMessageId) {
+    const parent = candidateById.get(current.replyToMessageId);
+    if (!parent || visited.has(parent.messageId)) {
+      break;
+    }
+    visited.add(parent.messageId);
+    current = parent;
+  }
+  return current.messageId;
+}
+
+async function partitionCaptureBatch(
   messages: ChannelInboundMessage[],
-  db: WorkspaceDatabase
-): PartitionedCaptureBatch {
-  const newCaptureMessages: ChannelInboundMessage[] = [];
+  db: WorkspaceDatabase,
+  deps: {
+    modelGateway: ModelGateway;
+    clock: Clock;
+    isStopped: () => boolean;
+  }
+): Promise<PartitionedCaptureBatch> {
+  const newCaptureCandidates: ChannelInboundMessage[] = [];
   const appendGroups = new Map<string, ChannelInboundMessage[]>();
   const batchMsgTarget = new Map<string, string>();
   let firstMessageTargetCaptureId: string | undefined;
@@ -85,11 +108,97 @@ function partitionCaptureBatch(
       group.push(msg);
       appendGroups.set(targetCaptureId, group);
     } else {
-      newCaptureMessages.push(msg);
+      newCaptureCandidates.push(msg);
     }
   }
 
-  return { appendGroups, newCaptureMessages };
+  if (newCaptureCandidates.length === 0) {
+    return { appendGroups, newCaptureGroups: [] };
+  }
+
+  const candidateById = new Map(
+    newCaptureCandidates.map((msg) => [msg.messageId, msg])
+  );
+  const distinctRoots: string[] = [];
+  const seenRoots = new Set<string>();
+  for (const msg of newCaptureCandidates) {
+    const rootId = resolveInBatchRootId(msg, candidateById);
+    if (!seenRoots.has(rootId)) {
+      seenRoots.add(rootId);
+      distinctRoots.push(rootId);
+    }
+  }
+
+  if (
+    distinctRoots.length < 2 ||
+    !deps.modelGateway.groupBurstMessages ||
+    deps.isStopped()
+  ) {
+    return { appendGroups, newCaptureGroups: [newCaptureCandidates] };
+  }
+
+  try {
+    const response = await deps.modelGateway.groupBurstMessages({
+      messages: newCaptureCandidates.map((msg) => ({
+        messageId: msg.messageId,
+        text: msg.text,
+        hasLinks: extractLinksFromMessage(msg).length > 0,
+        hasAttachments: (msg.attachments?.length ?? 0) > 0,
+        timestampMs: msg.timestampMs
+      }))
+    });
+    if (deps.isStopped()) {
+      return { appendGroups, newCaptureGroups: [] };
+    }
+    db.recordUsage(
+      "groupBurstMessages",
+      response.usage,
+      deps.clock.now().getTime()
+    );
+
+    const rootToGroupIdx = new Map<string, number>();
+    // First honor root message assignments so quote-reply children cannot override their parent's group.
+    for (let gIdx = 0; gIdx < response.data.groups.length; gIdx++) {
+      for (const rawId of response.data.groups[gIdx].messageIds) {
+        if (seenRoots.has(rawId) && !rootToGroupIdx.has(rawId)) {
+          rootToGroupIdx.set(rawId, gIdx);
+        }
+      }
+    }
+    for (let gIdx = 0; gIdx < response.data.groups.length; gIdx++) {
+      for (const rawId of response.data.groups[gIdx].messageIds) {
+        const msg = candidateById.get(rawId);
+        if (!msg) {
+          continue;
+        }
+        const rootId = resolveInBatchRootId(msg, candidateById);
+        if (!rootToGroupIdx.has(rootId)) {
+          rootToGroupIdx.set(rootId, gIdx);
+        }
+      }
+    }
+
+    if (rootToGroupIdx.size === 0) {
+      return { appendGroups, newCaptureGroups: [newCaptureCandidates] };
+    }
+
+    const fallbackGroupIdx = response.data.groups.length;
+    const buckets = new Map<number, ChannelInboundMessage[]>();
+    for (const msg of newCaptureCandidates) {
+      const rootId = resolveInBatchRootId(msg, candidateById);
+      const bucketIdx = rootToGroupIdx.get(rootId) ?? fallbackGroupIdx;
+      const bucket = buckets.get(bucketIdx) ?? [];
+      bucket.push(msg);
+      buckets.set(bucketIdx, bucket);
+    }
+
+    return {
+      appendGroups,
+      newCaptureGroups: [...buckets.values()].filter((g) => g.length > 0)
+    };
+  } catch {
+    return { appendGroups, newCaptureGroups: [newCaptureCandidates] };
+  }
 }
 
 export function createKokoroRuntime(
@@ -256,23 +365,18 @@ export function createKokoroRuntime(
     isStopped: () => stopped
   });
 
-  function toReplyTarget(message: ChannelInboundMessage): ChannelTarget {
-    return {
-      channelId: message.channelId,
-      conversationType: message.conversationType,
-      conversationId: message.conversationId,
-      recipientId: message.senderId
-    };
-  }
-
   function resolveDefaultOwnerTarget(): ChannelTarget {
     const latest = db.getLatestOwnerTarget(options.ownerIds);
     if (latest) {
       return latest;
     }
     const primaryOwner = options.ownerIds[0] ?? "owner";
+    const resolvedChannelId =
+      options.defaultChannelId?.trim() ||
+      ports.channel.channelId?.trim() ||
+      "default";
     return {
-      channelId: "qq-personal",
+      channelId: resolvedChannelId,
       conversationType: "private",
       conversationId: `private:${primaryOwner}`,
       recipientId: primaryOwner
@@ -287,7 +391,7 @@ export function createKokoroRuntime(
       return;
     }
 
-    const replyTarget = toReplyTarget(sourceMessage);
+    const replyTarget = toChannelReplyTarget(sourceMessage);
     const reminderResult = await reminderService.tryHandleReminderDirective(
       sourceMessage,
       directiveText,
@@ -401,7 +505,18 @@ export function createKokoroRuntime(
       }
     }
 
-    const { appendGroups, newCaptureMessages } = partitionCaptureBatch(messages, db);
+    const { appendGroups, newCaptureGroups } = await partitionCaptureBatch(
+      messages,
+      db,
+      {
+        modelGateway: ports.modelGateway,
+        clock: ports.clock,
+        isStopped: () => stopped
+      }
+    );
+    if (stopped) {
+      return [];
+    }
     const ids = new Set<string>();
 
     for (const [captureId, groupedMessages] of appendGroups.entries()) {
@@ -409,9 +524,11 @@ export function createKokoroRuntime(
       ids.add(captureId);
     }
 
-    if (newCaptureMessages.length > 0) {
-      const capture = digestor.createCaptureSync(newCaptureMessages);
-      ids.add(capture.id);
+    for (const groupMessages of newCaptureGroups) {
+      if (groupMessages.length > 0) {
+        const capture = digestor.createCaptureSync(groupMessages);
+        ids.add(capture.id);
+      }
     }
 
     return [...ids];
@@ -482,7 +599,7 @@ export function createKokoroRuntime(
 
     if (action.kind === "digest_pull") {
       db.recordInboundMessage(message, "digest_pull", nowMs);
-      await digestService.pullDigest(toReplyTarget(message));
+      await digestService.pullDigest(toChannelReplyTarget(message));
       return;
     }
 
@@ -491,7 +608,7 @@ export function createKokoroRuntime(
       softIntentService.recordSoftIntent(
         message,
         action.topic,
-        toReplyTarget(message)
+        toChannelReplyTarget(message)
       );
       return;
     }

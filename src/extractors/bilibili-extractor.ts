@@ -1,8 +1,9 @@
 import {
   formatTimestampLabel,
-  isBilibiliVideoUrl
-} from "../adapters/bilibili/ytdlp-parser.js";
-import { splitTranscriptIntoChunks } from "../adapters/openai/openai-model-gateway.js";
+  formatVisualFindingLine,
+  isBilibiliVideoUrl,
+  splitTranscriptIntoChunks
+} from "../domain/formatters.js";
 import type {
   CaptureExtractMetadata,
   CaptureLink,
@@ -426,20 +427,15 @@ async function analyzeExtractedKeyframes(
         });
         context.recordUsage?.("analyzeImage", analysis.usage);
 
-        const tsPrefix =
-          frame.timestampSeconds !== undefined
-            ? `[${formatTimestampLabel(frame.timestampSeconds)}] `
-            : "";
-        const parts = [
-          analysis.data.description,
-          ...(analysis.data.keyDetails ?? analysis.data.keyPoints ?? []),
-          analysis.data.extractedText
-            ? `画面文字：${analysis.data.extractedText}`
-            : ""
-        ].filter(Boolean);
-
-        if (parts.length > 0) {
-          findings.push(`${tsPrefix}${parts.join("；")}`);
+        const line = formatVisualFindingLine({
+          timestampSeconds: frame.timestampSeconds,
+          description: analysis.data.description,
+          keyDetails: analysis.data.keyDetails,
+          keyPoints: analysis.data.keyPoints,
+          extractedText: analysis.data.extractedText
+        });
+        if (line) {
+          findings.push(line);
         }
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
@@ -450,11 +446,13 @@ async function analyzeExtractedKeyframes(
   if (findings.length === 0) {
     for (const frame of frames) {
       if (frame.caption) {
-        const tsPrefix =
-          frame.timestampSeconds !== undefined
-            ? `[${formatTimestampLabel(frame.timestampSeconds)}] `
-            : "";
-        findings.push(`${tsPrefix}${frame.caption}`);
+        const line = formatVisualFindingLine({
+          timestampSeconds: frame.timestampSeconds,
+          caption: frame.caption
+        });
+        if (line) {
+          findings.push(line);
+        }
       }
     }
   }

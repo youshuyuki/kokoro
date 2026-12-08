@@ -154,10 +154,44 @@ export interface DigestEntryPayload {
   createdAtMs: number;
 }
 
+export interface DigestDeferredNotification {
+  index?: number;
+  id: string;
+  logId: string;
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  title?: string;
+  summary: string;
+  payloadText: string;
+  reason: string;
+  createdAtMs: number;
+}
+
+export type DigestSnapshotItemKind = "capture" | "deferred_notification";
+
+export interface DigestDeferredSnapshotItem {
+  kind: "deferred_notification";
+  index: number;
+  deferredNotificationId: string;
+  logId: string;
+  sourceType: AttentionSourceType;
+  taskId?: string;
+  title?: string;
+  summary: string;
+  payloadText: string;
+  reason: string;
+  createdAtMs: number;
+}
+
+export type DigestSnapshotItem =
+  | ({ kind: "capture" } & DigestEntryPayload)
+  | DigestDeferredSnapshotItem;
+
 export interface DigestSnapshot {
   digestId: string;
   createdAtMs: number;
   entries: DigestEntryPayload[];
+  items?: DigestSnapshotItem[];
 }
 
 export interface DigestInProgressItem {
@@ -229,18 +263,6 @@ export interface TaskOutcomeInput {
   requiresOwnerDecision?: boolean;
 }
 
-export interface DigestDeferredNotification {
-  id: string;
-  logId: string;
-  sourceType: AttentionSourceType;
-  taskId?: string;
-  title?: string;
-  summary: string;
-  payloadText: string;
-  reason: string;
-  createdAtMs: number;
-}
-
 export interface DigestForwardPayload {
   digestId: string;
   generatedAtMs: number;
@@ -276,7 +298,7 @@ export interface TaskStepRecord {
   id: number;
   taskId: string;
   stepIndex: number;
-  action: string;
+  stepType: string;
   toolName?: string;
   toolArgs?: Record<string, unknown>;
   outcomeStatus: TaskStepOutcomeStatus;
@@ -316,6 +338,7 @@ export interface WebServerAddress {
 
 export interface KokoroRuntimeOptions {
   ownerIds: string[];
+  defaultChannelId?: string;
   dataDir?: string;
   sqlitePath?: string;
   workspaceDir?: string;

@@ -24,6 +24,8 @@ import type {
   AnalyzeImageResult,
   DigestCaptureInput,
   DigestCaptureResult,
+  GroupBurstMessagesInput,
+  GroupBurstMessagesResult,
   IntentClassificationInput,
   IntentClassificationResult,
   ModelGateway,
@@ -276,6 +278,7 @@ export class FakeChannelPort implements ChannelPort {
 
 export class FakeModelGateway implements ModelGateway {
   readonly classifyCalls: IntentClassificationInput[] = [];
+  readonly groupBurstCalls: GroupBurstMessagesInput[] = [];
   readonly digestCalls: DigestCaptureInput[] = [];
   readonly replyCalls: ReplyDirectiveInput[] = [];
   readonly analyzeImageCalls: AnalyzeImageInput[] = [];
@@ -287,6 +290,9 @@ export class FakeModelGateway implements ModelGateway {
   onClassifyIntent?: (
     input: IntentClassificationInput
   ) => Promise<IntentClassificationResult> | IntentClassificationResult;
+  onGroupBurstMessages?: (
+    input: GroupBurstMessagesInput
+  ) => Promise<GroupBurstMessagesResult> | GroupBurstMessagesResult;
   onDigestCapture?: (
     input: DigestCaptureInput
   ) => Promise<DigestCaptureResult> | DigestCaptureResult;
@@ -308,6 +314,23 @@ export class FakeModelGateway implements ModelGateway {
   onSynthesizeResearch?: (
     input: SynthesizeResearchInput
   ) => Promise<SynthesizeResearchResult> | SynthesizeResearchResult;
+
+  get groupBurstMessages(): ModelGateway["groupBurstMessages"] {
+    const handler = this.onGroupBurstMessages;
+    if (!handler) {
+      return undefined;
+    }
+    return async (
+      input: GroupBurstMessagesInput
+    ): Promise<ModelResponse<GroupBurstMessagesResult>> => {
+      this.groupBurstCalls.push(input);
+      const data = await handler(input);
+      return {
+        data,
+        usage: { inputTokens: 18, outputTokens: 12, totalTokens: 30, model: "fake-fast" }
+      };
+    };
+  }
 
   get analyzeImage(): ModelGateway["analyzeImage"] {
     const handler = this.onAnalyzeImage;

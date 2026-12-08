@@ -296,7 +296,7 @@ export class MarkdownArchive {
       for (const step of params.steps) {
         const toolLabel = step.toolName ? ` (${step.toolName})` : "";
         lines.push(
-          `- Step ${step.stepIndex} [${step.action}${toolLabel}] (${step.outcomeStatus}, tokens=${step.tokenUsageTotal}): ${step.outputSummary}`
+          `- Step ${step.stepIndex} [${step.stepType}${toolLabel}] (${step.outcomeStatus}, tokens=${step.tokenUsageTotal}): ${step.outputSummary}`
         );
       }
       lines.push("");
