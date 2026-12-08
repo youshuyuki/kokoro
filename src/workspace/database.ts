@@ -1,0 +1,602 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type {
+  CaptureDigestionStatus,
+  CaptureLink,
+  CaptureRecord,
+  CaptureSourceItem,
+  ChannelInboundMessage,
+  DigestEntryPayload,
+  ExtractionQuality
+} from "../domain/types.js";
+import type { TokenUsage } from "../ports/model-gateway.js";
+
+export interface CreateCaptureParams {
+  id: string;
+  channelId: string;
+  conversationId: string;
+  ownerId: string;
+  originalLinks: CaptureLink[];
+  rawAnnotations: string[];
+  rawText: string;
+  sourceItems: CaptureSourceItem[];
+  markdownPath: string;
+  createdAtMs: number;
+}
+
+export interface CompleteCaptureParams {
+  captureId: string;
+  extractionQuality: ExtractionQuality;
+  title: string;
+  summary: string;
+  keyPoints: string[];
+  tags: string[];
+  worthWatching?: string;
+  markdownPath: string;
+  digestedAtMs: number;
+}
+
+export interface AppendCaptureItemsParams {
+  captureId: string;
+  originalLinks: CaptureLink[];
+  rawAnnotations: string[];
+  rawText: string;
+  sourceItems: CaptureSourceItem[];
+  markdownPath: string;
+  updatedAtMs: number;
+}
+
+export interface RecordDigestParams {
+  digestId: string;
+  channelId: string;
+  conversationId: string;
+  bookmarkBeforeSeq: number;
+  bookmarkAfterSeq: number;
+  deliveredVia: "forward" | "text_fallback" | "empty_notice";
+  renderedText: string;
+  createdAtMs: number;
+  entries: Array<{
+    index: number;
+    captureId: string;
+    digestSeq: number;
+    snapshot: DigestEntryPayload;
+  }>;
+}
+
+interface CaptureRow {
+  id: string;
+  created_seq: number;
+  channel_id: string;
+  conversation_id: string;
+  owner_id: string;
+  digestion_status: CaptureDigestionStatus;
+  extraction_quality: ExtractionQuality;
+  title: string | null;
+  summary: string | null;
+  key_points_json: string;
+  tags_json: string;
+  worth_watching: string | null;
+  original_links_json: string;
+  raw_annotations_json: string;
+  raw_text: string;
+  source_items_json: string;
+  markdown_path: string | null;
+  digest_seq: number | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+  digested_at_ms: number | null;
+}
+
+export class WorkspaceDatabase {
+  private readonly db: DatabaseSync;
+
+  constructor(sqlitePath: string) {
+    if (sqlitePath !== ":memory:") {
+      mkdirSync(path.dirname(sqlitePath), { recursive: true });
+    }
+    this.db = new DatabaseSync(sqlitePath);
+    if (sqlitePath !== ":memory:") {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+    }
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS workspace_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS inbound_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        conversation_type TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        reply_to_message_id TEXT,
+        segments_json TEXT NOT NULL,
+        attachments_json TEXT NOT NULL,
+        raw_metadata_json TEXT NOT NULL,
+        capture_id TEXT,
+        classification TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        UNIQUE(channel_id, message_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS captures (
+        id TEXT PRIMARY KEY,
+        created_seq INTEGER NOT NULL UNIQUE,
+        channel_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        digestion_status TEXT NOT NULL,
+        extraction_quality TEXT NOT NULL,
+        title TEXT,
+        summary TEXT,
+        key_points_json TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        worth_watching TEXT,
+        original_links_json TEXT NOT NULL,
+        raw_annotations_json TEXT NOT NULL,
+        raw_text TEXT NOT NULL,
+        source_items_json TEXT NOT NULL,
+        markdown_path TEXT,
+        digest_seq INTEGER,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        digested_at_ms INTEGER
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS captures_fts USING fts5(
+        capture_id UNINDEXED,
+        title,
+        summary,
+        raw_annotations,
+        raw_text,
+        tags
+      );
+
+      CREATE TABLE IF NOT EXISTS digests (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        bookmark_before_seq INTEGER NOT NULL,
+        bookmark_after_seq INTEGER NOT NULL,
+        delivered_via TEXT NOT NULL,
+        rendered_text TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS digest_items (
+        digest_id TEXT NOT NULL,
+        item_index INTEGER NOT NULL,
+        capture_id TEXT NOT NULL,
+        digest_seq INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        PRIMARY KEY (digest_id, item_index)
+      );
+
+      CREATE TABLE IF NOT EXISTS usage_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        operation TEXT NOT NULL,
+        model TEXT,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        total_tokens INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+    `);
+
+    this.ensureMetaDefault("next_created_seq", "0");
+    this.ensureMetaDefault("next_digest_seq", "0");
+    this.ensureMetaDefault("digest_bookmark_seq", "0");
+    this.ensureMetaDefault("schema_version", "1");
+  }
+
+  private ensureMetaDefault(key: string, value: string): void {
+    this.db
+      .prepare("INSERT OR IGNORE INTO workspace_meta (key, value) VALUES (?, ?)")
+      .run(key, value);
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure if transaction was already closed.
+      }
+      throw error;
+    }
+  }
+
+  private nextSequenceValue(key: string): number {
+    const row = this.db
+      .prepare("SELECT value FROM workspace_meta WHERE key = ?")
+      .get(key) as { value: string } | undefined;
+    const next = (row ? Number.parseInt(row.value, 10) : 0) + 1;
+    this.db
+      .prepare("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)")
+      .run(key, String(next));
+    return next;
+  }
+
+  getDigestBookmarkSeq(): number {
+    const row = this.db
+      .prepare("SELECT value FROM workspace_meta WHERE key = ?")
+      .get("digest_bookmark_seq") as { value: string } | undefined;
+    return row ? Number.parseInt(row.value, 10) : 0;
+  }
+
+  hasInboundMessage(channelId: string, messageId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS found FROM inbound_messages WHERE channel_id = ? AND message_id = ?")
+      .get(channelId, messageId) as { found: number } | undefined;
+    return row !== undefined;
+  }
+
+  recordInboundMessage(
+    message: ChannelInboundMessage,
+    classification: "pending" | "capture" | "directive" | "digest_pull",
+    createdAtMs: number,
+    captureId?: string
+  ): boolean {
+    const result = this.db
+      .prepare(`
+        INSERT OR IGNORE INTO inbound_messages (
+          channel_id, message_id, sender_id, conversation_type, conversation_id,
+          timestamp_ms, text, reply_to_message_id, segments_json, attachments_json,
+          raw_metadata_json, capture_id, classification, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        message.channelId,
+        message.messageId,
+        message.senderId,
+        message.conversationType,
+        message.conversationId,
+        message.timestampMs,
+        message.text,
+        message.replyToMessageId ?? null,
+        JSON.stringify(message.segments),
+        JSON.stringify(message.attachments ?? []),
+        JSON.stringify(message.rawMetadata ?? {}),
+        captureId ?? null,
+        classification,
+        createdAtMs
+      );
+    return Number(result.changes) > 0;
+  }
+
+  linkMessagesToCapture(
+    channelId: string,
+    messageIds: string[],
+    captureId: string
+  ): void {
+    const stmt = this.db.prepare(
+      "UPDATE inbound_messages SET capture_id = ?, classification = 'capture' WHERE channel_id = ? AND message_id = ?"
+    );
+    for (const messageId of messageIds) {
+      stmt.run(captureId, channelId, messageId);
+    }
+  }
+
+  updateMessagesClassification(
+    channelId: string,
+    messageIds: string[],
+    classification: "capture" | "directive" | "digest_pull"
+  ): void {
+    const stmt = this.db.prepare(
+      "UPDATE inbound_messages SET classification = ? WHERE channel_id = ? AND message_id = ?"
+    );
+    for (const messageId of messageIds) {
+      stmt.run(classification, channelId, messageId);
+    }
+  }
+
+  findCaptureIdBySourceMessage(
+    channelId: string,
+    messageId: string
+  ): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT capture_id FROM inbound_messages WHERE channel_id = ? AND message_id = ? AND capture_id IS NOT NULL"
+      )
+      .get(channelId, messageId) as { capture_id: string } | undefined;
+    return row?.capture_id;
+  }
+
+  createCapture(params: CreateCaptureParams): CaptureRecord {
+    return this.runInTransaction(() => {
+      const createdSeq = this.nextSequenceValue("next_created_seq");
+      this.db
+        .prepare(`
+          INSERT INTO captures (
+            id, created_seq, channel_id, conversation_id, owner_id,
+            digestion_status, extraction_quality, title, summary,
+            key_points_json, tags_json, worth_watching,
+            original_links_json, raw_annotations_json, raw_text, source_items_json,
+            markdown_path, digest_seq, created_at_ms, updated_at_ms, digested_at_ms
+          ) VALUES (?, ?, ?, ?, ?, 'digesting', 'full', NULL, NULL, '[]', '[]', NULL, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
+        `)
+        .run(
+          params.id,
+          createdSeq,
+          params.channelId,
+          params.conversationId,
+          params.ownerId,
+          JSON.stringify(params.originalLinks),
+          JSON.stringify(params.rawAnnotations),
+          params.rawText,
+          JSON.stringify(params.sourceItems),
+          params.markdownPath,
+          params.createdAtMs,
+          params.createdAtMs
+        );
+
+      this.linkMessagesToCapture(
+        params.channelId,
+        params.sourceItems.map((item) => item.messageId),
+        params.id
+      );
+
+      this.syncFts(
+        params.id,
+        "",
+        "",
+        params.rawAnnotations.join("\n"),
+        params.rawText,
+        ""
+      );
+
+      return this.getCaptureById(params.id)!;
+    });
+  }
+
+  appendCaptureItems(params: AppendCaptureItemsParams): CaptureRecord {
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(`
+          UPDATE captures
+          SET digestion_status = 'digesting',
+              original_links_json = ?,
+              raw_annotations_json = ?,
+              raw_text = ?,
+              source_items_json = ?,
+              markdown_path = ?,
+              updated_at_ms = ?
+          WHERE id = ?
+        `)
+        .run(
+          JSON.stringify(params.originalLinks),
+          JSON.stringify(params.rawAnnotations),
+          params.rawText,
+          JSON.stringify(params.sourceItems),
+          params.markdownPath,
+          params.updatedAtMs,
+          params.captureId
+        );
+
+      const updated = this.getCaptureById(params.captureId)!;
+      this.linkMessagesToCapture(
+        updated.channelId,
+        params.sourceItems.map((item) => item.messageId),
+        params.captureId
+      );
+      this.syncFts(
+        updated.id,
+        updated.title ?? "",
+        updated.summary ?? "",
+        updated.rawAnnotations.join("\n"),
+        updated.rawText,
+        updated.tags.join(" ")
+      );
+      return updated;
+    });
+  }
+
+  completeCapture(params: CompleteCaptureParams): CaptureRecord {
+    return this.runInTransaction(() => {
+      const existing = this.getCaptureById(params.captureId);
+      if (!existing) {
+        throw new Error(`Capture not found: ${params.captureId}`);
+      }
+      const digestSeq = this.nextSequenceValue("next_digest_seq");
+      this.db
+        .prepare(`
+          UPDATE captures
+          SET digestion_status = 'completed',
+              extraction_quality = ?,
+              title = ?,
+              summary = ?,
+              key_points_json = ?,
+              tags_json = ?,
+              worth_watching = ?,
+              markdown_path = ?,
+              digest_seq = ?,
+              updated_at_ms = ?,
+              digested_at_ms = ?
+          WHERE id = ?
+        `)
+        .run(
+          params.extractionQuality,
+          params.title,
+          params.summary,
+          JSON.stringify(params.keyPoints),
+          JSON.stringify(params.tags),
+          params.worthWatching ?? null,
+          params.markdownPath,
+          digestSeq,
+          params.digestedAtMs,
+          params.digestedAtMs,
+          params.captureId
+        );
+
+      const updated = this.getCaptureById(params.captureId)!;
+      this.syncFts(
+        updated.id,
+        updated.title ?? "",
+        updated.summary ?? "",
+        updated.rawAnnotations.join("\n"),
+        updated.rawText,
+        updated.tags.join(" ")
+      );
+      return updated;
+    });
+  }
+
+  private syncFts(
+    captureId: string,
+    title: string,
+    summary: string,
+    rawAnnotations: string,
+    rawText: string,
+    tags: string
+  ): void {
+    this.db.prepare("DELETE FROM captures_fts WHERE capture_id = ?").run(captureId);
+    this.db
+      .prepare(
+        "INSERT INTO captures_fts (capture_id, title, summary, raw_annotations, raw_text, tags) VALUES (?, ?, ?, ?, ?, ?)"
+      )
+      .run(captureId, title, summary, rawAnnotations, rawText, tags);
+  }
+
+  getCaptureById(captureId: string): CaptureRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM captures WHERE id = ?")
+      .get(captureId) as CaptureRow | undefined;
+    return row ? this.mapCaptureRow(row) : undefined;
+  }
+
+  listPendingDigestCaptures(afterDigestSeq: number): CaptureRecord[] {
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM captures
+        WHERE digestion_status = 'completed'
+          AND digest_seq IS NOT NULL
+          AND digest_seq > ?
+        ORDER BY created_at_ms ASC, created_seq ASC
+      `)
+      .all(afterDigestSeq) as unknown as CaptureRow[];
+    return rows.map((row) => this.mapCaptureRow(row));
+  }
+
+  listInProgressCaptures(): CaptureRecord[] {
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM captures
+        WHERE digestion_status IN ('pending', 'digesting')
+        ORDER BY created_at_ms ASC, created_seq ASC
+      `)
+      .all() as unknown as CaptureRow[];
+    return rows.map((row) => this.mapCaptureRow(row));
+  }
+
+  recordDigestDelivery(params: RecordDigestParams): void {
+    this.runInTransaction(() => {
+      this.db
+        .prepare(`
+          INSERT INTO digests (
+            id, channel_id, conversation_id, bookmark_before_seq,
+            bookmark_after_seq, delivered_via, rendered_text, created_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          params.digestId,
+          params.channelId,
+          params.conversationId,
+          params.bookmarkBeforeSeq,
+          params.bookmarkAfterSeq,
+          params.deliveredVia,
+          params.renderedText,
+          params.createdAtMs
+        );
+
+      const itemStmt = this.db.prepare(`
+        INSERT INTO digest_items (
+          digest_id, item_index, capture_id, digest_seq, snapshot_json
+        ) VALUES (?, ?, ?, ?, ?)
+      `);
+      for (const entry of params.entries) {
+        itemStmt.run(
+          params.digestId,
+          entry.index,
+          entry.captureId,
+          entry.digestSeq,
+          JSON.stringify(entry.snapshot)
+        );
+      }
+
+      if (params.bookmarkAfterSeq > params.bookmarkBeforeSeq) {
+        this.db
+          .prepare("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)")
+          .run("digest_bookmark_seq", String(params.bookmarkAfterSeq));
+      }
+      this.db
+        .prepare("INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)")
+        .run("last_digest_id", params.digestId);
+    });
+  }
+
+  recordUsage(
+    operation: string,
+    usage: TokenUsage,
+    createdAtMs: number
+  ): void {
+    this.db
+      .prepare(`
+        INSERT INTO usage_records (
+          operation, model, input_tokens, output_tokens, total_tokens, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        operation,
+        usage.model ?? null,
+        usage.inputTokens,
+        usage.outputTokens,
+        usage.totalTokens,
+        createdAtMs
+      );
+  }
+
+  private mapCaptureRow(row: CaptureRow): CaptureRecord {
+    return {
+      id: row.id,
+      createdSeq: row.created_seq,
+      channelId: row.channel_id,
+      conversationId: row.conversation_id,
+      ownerId: row.owner_id,
+      digestionStatus: row.digestion_status,
+      extractionQuality: row.extraction_quality,
+      title: row.title ?? undefined,
+      summary: row.summary ?? undefined,
+      keyPoints: JSON.parse(row.key_points_json) as string[],
+      tags: JSON.parse(row.tags_json) as string[],
+      worthWatching: row.worth_watching ?? undefined,
+      originalLinks: JSON.parse(row.original_links_json) as CaptureLink[],
+      rawAnnotations: JSON.parse(row.raw_annotations_json) as string[],
+      rawText: row.raw_text,
+      sourceItems: JSON.parse(row.source_items_json) as CaptureSourceItem[],
+      markdownPath: row.markdown_path ?? undefined,
+      digestSeq: row.digest_seq ?? undefined,
+      createdAtMs: row.created_at_ms,
+      updatedAtMs: row.updated_at_ms,
+      digestedAtMs: row.digested_at_ms ?? undefined
+    };
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

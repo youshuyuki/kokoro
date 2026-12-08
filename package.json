@@ -1,0 +1,24 @@
+{
+  "name": "kokoro",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Kokoro personal efficiency agent core",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "vitest run",
+    "start": "node dist/cli/main.js",
+    "dev": "tsx src/cli/main.ts"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
