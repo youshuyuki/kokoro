@@ -52,6 +52,28 @@ export interface CaptureSourceItem {
 
 export type CaptureDigestionStatus = "pending" | "digesting" | "completed";
 export type ExtractionQuality = "full" | "limited";
+export type RelatedCaptureRelation = "related" | "contradiction" | "continuation";
+
+export interface RelatedCaptureReference {
+  captureId: string;
+  title?: string;
+  relation: RelatedCaptureRelation;
+  reason: string;
+  score: number;
+  createdAtMs?: number;
+}
+
+export interface RelatedCaptureCandidate {
+  captureId: string;
+  title?: string;
+  summary?: string;
+  keyPoints: string[];
+  tags: string[];
+  rawAnnotations: string[];
+  score: number;
+  matchedTerms: string[];
+  createdAtMs: number;
+}
 
 export interface CaptureRecord {
   id: string;
@@ -66,6 +88,7 @@ export interface CaptureRecord {
   keyPoints: string[];
   tags: string[];
   worthWatching?: string;
+  relatedCaptures: RelatedCaptureReference[];
   originalLinks: CaptureLink[];
   rawAnnotations: string[];
   rawText: string;
@@ -82,9 +105,11 @@ export interface DigestEntryPayload {
   captureId: string;
   title?: string;
   originalLinks: string[];
+  worthWatching?: string;
   summary: string;
   keyPoints: string[];
   rawAnnotations: string[];
+  relatedCaptures: RelatedCaptureReference[];
   extractionQuality: ExtractionQuality;
   createdAtMs: number;
 }
@@ -101,6 +126,26 @@ export interface DigestForwardPayload {
   entries: DigestEntryPayload[];
   inProgressItems: DigestInProgressItem[];
   renderedText: string;
+}
+
+export interface QuietHoursConfig {
+  start: string;
+  end: string;
+}
+
+export interface ProfileChangeLogEntry {
+  timestamp: string;
+  reason: string;
+  summary: string;
+}
+
+export interface OwnerProfile {
+  interests: string[];
+  activeProjects: string[];
+  summaryStylePreferences: string[];
+  quietHours: QuietHoursConfig;
+  dailyInterruptBudget: number;
+  changeLog: ProfileChangeLogEntry[];
 }
 
 export interface KokoroRuntimeOptions {

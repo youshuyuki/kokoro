@@ -4,13 +4,25 @@ import type {
   CaptureRecord,
   CaptureSourceItem,
   ChannelInboundMessage,
-  ExtractionQuality
+  ExtractionQuality,
+  OwnerProfile,
+  RelatedCaptureCandidate,
+  RelatedCaptureReference
 } from "../domain/types.js";
 import type { Clock } from "../ports/clock.js";
 import type { ExternalToolsPort, WebPageContent } from "../ports/external-tools.js";
-import type { ModelGateway } from "../ports/model-gateway.js";
+import type {
+  ModelGateway,
+  ProfileUpdateCandidate
+} from "../ports/model-gateway.js";
 import type { WorkspaceDatabase } from "../workspace/database.js";
+import type { KnowledgeIndex } from "../workspace/knowledge-index.js";
 import type { MarkdownArchive } from "../workspace/markdown-archive.js";
+import {
+  formatProfileContext,
+  GENERIC_PROFILE_TOPICS,
+  type ProfileStore
+} from "../workspace/profile-store.js";
 
 const URL_REGEX = /https?:\/\/[^\s<>"')\]\}]+/gi;
 const TRAILING_PUNCT_REGEX = /[.,;!?，。！？；：）】》]+$/;
@@ -90,9 +102,97 @@ export function toSourceItem(message: ChannelInboundMessage): CaptureSourceItem 
   };
 }
 
+const RECURRING_TOPIC_THRESHOLD = 3;
+
+function deriveFallbackProfileCandidates(
+  completed: CaptureRecord,
+  recentCaptures: CaptureRecord[],
+  currentProfile: OwnerProfile
+): ProfileUpdateCandidate[] {
+  if (completed.tags.length === 0) {
+    return [];
+  }
+
+  const existingInterests = new Set(
+    currentProfile.interests.map((item) => item.trim().toLowerCase())
+  );
+  const tagCounts = new Map<string, { display: string; count: number }>();
+
+  for (const capture of recentCaptures) {
+    const seenInCapture = new Set<string>();
+    for (const rawTag of capture.tags) {
+      const display = rawTag.trim();
+      const norm = display.toLowerCase();
+      if (
+        norm.length < 2 ||
+        GENERIC_PROFILE_TOPICS.has(norm) ||
+        seenInCapture.has(norm)
+      ) {
+        continue;
+      }
+      seenInCapture.add(norm);
+      const prev = tagCounts.get(norm);
+      tagCounts.set(norm, {
+        display: prev?.display ?? display,
+        count: (prev?.count ?? 0) + 1
+      });
+    }
+  }
+
+  const candidates: ProfileUpdateCandidate[] = [];
+  for (const rawTag of completed.tags) {
+    const norm = rawTag.trim().toLowerCase();
+    if (existingInterests.has(norm)) {
+      continue;
+    }
+    const stat = tagCounts.get(norm);
+    if (stat && stat.count >= RECURRING_TOPIC_THRESHOLD) {
+      candidates.push({
+        field: "interests",
+        action: "add",
+        value: stat.display,
+        confidence: 0.9,
+        reason: `近 ${stat.count} 次收藏持续涉及该主题，增量补充关注领域`
+      });
+    }
+  }
+
+  return candidates;
+}
+
+function deriveFallbackWorthWatching(
+  profile: OwnerProfile,
+  candidateText: string
+): string | undefined {
+  if (profile.interests.length === 0 && profile.activeProjects.length === 0) {
+    return undefined;
+  }
+  const normalizedHaystack = candidateText.toLowerCase();
+  const matchedInterests = profile.interests.filter((interest) =>
+    normalizedHaystack.includes(interest.trim().toLowerCase())
+  );
+  const matchedProjects = profile.activeProjects.filter((project) =>
+    normalizedHaystack.includes(project.trim().toLowerCase())
+  );
+
+  const reasons: string[] = [];
+  if (matchedInterests.length > 0) {
+    reasons.push(`命中关注领域：${matchedInterests.join("、")}`);
+  }
+  if (matchedProjects.length > 0) {
+    reasons.push(`关联在研项目：${matchedProjects.join("、")}`);
+  }
+  if (reasons.length > 0) {
+    return `值得看（${reasons.join("；")}）`;
+  }
+  return "一般（暂未直接命中当前关注领域或项目）";
+}
+
 export class CaptureDigestor {
   private readonly db: WorkspaceDatabase;
   private readonly archive: MarkdownArchive;
+  private readonly profileStore: ProfileStore;
+  private readonly knowledgeIndex: KnowledgeIndex;
   private readonly modelGateway: ModelGateway;
   private readonly externalTools: ExternalToolsPort;
   private readonly clock: Clock;
@@ -101,12 +201,16 @@ export class CaptureDigestor {
   constructor(deps: {
     db: WorkspaceDatabase;
     archive: MarkdownArchive;
+    profileStore: ProfileStore;
+    knowledgeIndex: KnowledgeIndex;
     modelGateway: ModelGateway;
     externalTools: ExternalToolsPort;
     clock: Clock;
   }) {
     this.db = deps.db;
     this.archive = deps.archive;
+    this.profileStore = deps.profileStore;
+    this.knowledgeIndex = deps.knowledgeIndex;
     this.modelGateway = deps.modelGateway;
     this.externalTools = deps.externalTools;
     this.clock = deps.clock;
@@ -265,6 +369,23 @@ export class CaptureDigestor {
     let keyPoints: string[] = [...latest.rawAnnotations];
     let tags: string[] = [];
     let worthWatching: string | undefined;
+    let modelProvidedRelations: RelatedCaptureReference[] | undefined;
+
+    const liveProfile = this.profileStore.load();
+    const profileContext = formatProfileContext(liveProfile);
+    const extractedText = extractedPages
+      .map((page) => [page.title ?? "", page.textContent ?? ""].filter(Boolean).join(" "))
+      .filter(Boolean)
+      .join("\n");
+    const preRelatedCandidates = this.knowledgeIndex.findRelatedCandidates(
+      {
+        excludeCaptureId: latest.id,
+        title: latest.originalLinks[0]?.title,
+        rawAnnotations: latest.rawAnnotations,
+        rawText: [latest.rawText, extractedText].filter(Boolean).join("\n")
+      },
+      3
+    );
 
     try {
       const response = await this.modelGateway.digestCapture({
@@ -273,7 +394,11 @@ export class CaptureDigestor {
         annotations: latest.rawAnnotations,
         links: latest.originalLinks,
         extractedPages: extractedPages.length > 0 ? extractedPages : undefined,
-        sourceItems: latest.sourceItems
+        sourceItems: latest.sourceItems,
+        profileContext,
+        profile: liveProfile,
+        relatedCandidates:
+          preRelatedCandidates.length > 0 ? preRelatedCandidates : undefined
       });
 
       if (this.isStopped) {
@@ -285,12 +410,54 @@ export class CaptureDigestor {
       summary = response.data.summary || summary;
       keyPoints = response.data.keyPoints ?? keyPoints;
       tags = response.data.tags ?? [];
-      worthWatching = response.data.worthWatching;
+      modelProvidedRelations = response.data.relatedCaptures;
+      worthWatching =
+        response.data.worthWatching ??
+        deriveFallbackWorthWatching(
+          liveProfile,
+          [title, summary, ...keyPoints, ...tags, latest.rawText].join("\n")
+        );
     } catch {
       if (this.isStopped) {
         return undefined;
       }
       extractionQuality = "limited";
+      worthWatching = deriveFallbackWorthWatching(
+        liveProfile,
+        [title, summary, ...keyPoints, latest.rawText].join("\n")
+      );
+    }
+
+    const finalCandidates = this.mergeRelatedCandidates(
+      preRelatedCandidates,
+      this.knowledgeIndex.findRelatedCandidates(
+        {
+          excludeCaptureId: latest.id,
+          title,
+          summary,
+          keyPoints,
+          tags,
+          rawAnnotations: latest.rawAnnotations,
+          rawText: latest.rawText
+        },
+        3
+      )
+    );
+
+    const relatedCaptures = await this.resolveRelatedCaptures({
+      captureId: latest.id,
+      title,
+      summary,
+      keyPoints,
+      tags,
+      annotations: latest.rawAnnotations,
+      rawText: latest.rawText,
+      candidates: finalCandidates,
+      modelProvidedRelations
+    });
+
+    if (this.isStopped) {
+      return undefined;
     }
 
     const markdownPath =
@@ -305,11 +472,139 @@ export class CaptureDigestor {
       keyPoints,
       tags,
       worthWatching,
+      relatedCaptures,
       markdownPath,
       digestedAtMs: this.clock.now().getTime()
     });
 
+    this.knowledgeIndex.indexCapture(completed);
     this.archive.writeCapture(completed);
+    if (extractionQuality === "full") {
+      await this.maybeApplyCautiousProfileUpdates(completed, liveProfile);
+    }
     return completed;
+  }
+
+  private async maybeApplyCautiousProfileUpdates(
+    completed: CaptureRecord,
+    liveProfile: OwnerProfile
+  ): Promise<void> {
+    if (this.isStopped) {
+      return;
+    }
+    const recentCaptures = this.db.listCompletedCaptures(100);
+
+    if (this.modelGateway.extractProfileUpdates) {
+      try {
+        const response = await this.modelGateway.extractProfileUpdates({
+          captureId: completed.id,
+          rawText: completed.rawText,
+          annotations: completed.rawAnnotations,
+          title: completed.title,
+          summary: completed.summary,
+          tags: completed.tags,
+          currentProfile: liveProfile,
+          recentCaptures: recentCaptures.slice(0, 15).map((item) => ({
+            id: item.id,
+            title: item.title,
+            tags: item.tags,
+            rawAnnotations: item.rawAnnotations
+          }))
+        });
+        if (this.isStopped) {
+          return;
+        }
+        this.db.recordUsage(
+          "extractProfileUpdates",
+          response.usage,
+          this.clock.now().getTime()
+        );
+        this.profileStore.applyCautiousUpdates(response.data.candidates);
+      } catch {
+        // Ignore profile extraction errors; never fail capture digestion.
+      }
+      return;
+    }
+
+    const fallbackCandidates = deriveFallbackProfileCandidates(
+      completed,
+      recentCaptures,
+      liveProfile
+    );
+    this.profileStore.applyCautiousUpdates(fallbackCandidates);
+  }
+
+  private mergeRelatedCandidates(
+    primary: RelatedCaptureCandidate[],
+    secondary: RelatedCaptureCandidate[]
+  ): RelatedCaptureCandidate[] {
+    const byId = new Map<string, RelatedCaptureCandidate>();
+    for (const item of [...primary, ...secondary]) {
+      const existing = byId.get(item.captureId);
+      if (!existing || item.score > existing.score) {
+        byId.set(item.captureId, item);
+      }
+    }
+    return Array.from(byId.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 3);
+  }
+
+  private async resolveRelatedCaptures(params: {
+    captureId: string;
+    title: string;
+    summary: string;
+    keyPoints: string[];
+    tags: string[];
+    annotations: string[];
+    rawText: string;
+    candidates: RelatedCaptureCandidate[];
+    modelProvidedRelations?: RelatedCaptureReference[];
+  }): Promise<RelatedCaptureReference[]> {
+    if (params.modelProvidedRelations && params.modelProvidedRelations.length > 0) {
+      return params.modelProvidedRelations;
+    }
+
+    if (params.candidates.length === 0) {
+      return [];
+    }
+
+    if (this.modelGateway.evaluateRelatedCaptures) {
+      try {
+        const evalResponse = await this.modelGateway.evaluateRelatedCaptures({
+          captureId: params.captureId,
+          title: params.title,
+          summary: params.summary,
+          keyPoints: params.keyPoints,
+          tags: params.tags,
+          annotations: params.annotations,
+          candidates: params.candidates
+        });
+        if (!this.isStopped) {
+          this.db.recordUsage(
+            "evaluateRelatedCaptures",
+            evalResponse.usage,
+            this.clock.now().getTime()
+          );
+        }
+        if (evalResponse.data.relatedCaptures.length > 0) {
+          return evalResponse.data.relatedCaptures;
+        }
+      } catch {
+        // Fall through to deterministic heuristic relation synthesis
+      }
+    }
+
+    return this.knowledgeIndex.discoverRelationsHeuristic(
+      {
+        title: params.title,
+        summary: params.summary,
+        keyPoints: params.keyPoints,
+        tags: params.tags,
+        rawAnnotations: params.annotations,
+        rawText: params.rawText
+      },
+      params.candidates
+    );
   }
 }
