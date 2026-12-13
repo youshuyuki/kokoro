@@ -9,7 +9,8 @@
     "build": "tsc",
     "test": "vitest run",
     "start": "node dist/cli/main.js",
-    "dev": "tsx src/cli/main.ts"
+    "dev": "tsx src/cli/main.ts",
+    "launcher": "node scripts/launcher.mjs --open"
   },
   "dependencies": {
     "ws": "^8.23.1"

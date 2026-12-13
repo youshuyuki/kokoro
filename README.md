@@ -59,6 +59,7 @@
 | | `ONEBOT_ACCESS_TOKEN` | *(空)* | NapCat WebSocket `Authorization: Bearer` 鉴权密钥 |
 | | `ONEBOT_SELF_ID` | *(空)* | 可选指定协议端 QQ 号（用于构造 **Digest** 合并节点） |
 | | `ONEBOT_CHANNEL_ID` | `qq-napcat` | **Channel** 逻辑标识 |
+| | `NAPCAT_QUICK_PASSWORD_MD5` | *(空)* | 可选 QQ 密码 32 位小写 MD5；快速登录票据过期时用于自动回退登录（建议通过本地启动面板写入 `.env`） |
 | **三档云端模型** | `OPENAI_BASE_URL` / `OPENAI_API_KEY` | `https://api.openai.com/v1` | 共享回退地址与密钥 |
 | | `KOKORO_ROUTER_BASE_URL` / `_API_KEY` / `_MODEL` | `gpt-4o-mini` | 路由档：意图判定、**Profile** 增量提取、**Attention Gate** 评估 |
 | | `KOKORO_MAIN_BASE_URL` / `_API_KEY` / `_MODEL` | `gpt-4o` | 主推理/多模态档：摘要、截图/关键帧视觉理解、问答与深度调研 |
@@ -127,6 +128,18 @@ docker compose --env-file .env config
 ```bash
 docker compose up -d --build
 ```
+
+#### Windows 一键启动面板（日常推荐）
+
+如果每次电脑开机都需要手工启动 Docker Desktop、Compose 与检查 QQ 登录，可以直接双击仓库根目录下的 `start-kokoro.bat`（或运行 `npm run launcher`）：
+
+1. 自动唤起本地浏览器面板（仅监听 `127.0.0.1` 随机鉴权口令）；
+2. 若 Docker Desktop 尚未打开，自动启动并等待引擎就绪；
+3. 自动拉起 `kokoro-napcat` 与 `kokoro-core`；
+4. 自动检测 QQ 在线状态：若快速登录或 `NAPCAT_QUICK_PASSWORD_MD5` 回退登录未自动过关，直接在启动面板内嵌实时二维码供扫码（无需另外找 `6099` Token）；
+5. QQ 上线并开启 `3001` 端口后，自动确认 `kokoro-core` 握手就绪并给出 `http://127.0.0.1:3210` 控制台入口。
+
+> 提示：可右键 `start-kokoro.bat` -> 「发送到桌面快捷方式」放到桌面一键启动；在面板的「记住密码」折叠栏填入 QQ 密码后，会在本地即时计算为 32 位 MD5 存入 `.env` 的 `NAPCAT_QUICK_PASSWORD_MD5`（不明文落盘），作为断线多日后的回退登录手段。
 
 ### 3. 首次登录 NapCat 并确认 OneBot 11 配置
 
