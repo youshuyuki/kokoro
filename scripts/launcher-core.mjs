@@ -231,3 +231,29 @@ export function isValidSessionToken(providedToken, expectedToken) {
   }
   return crypto.timingSafeEqual(a, b);
 }
+
+/**
+ * Return only the log slice from the latest NapCat worker boot (after last WebUi banner).
+ */
+export function extractLogsSinceLastBoot(logsText = "") {
+  if (typeof logsText !== "string" || !logsText) {
+    return "";
+  }
+  const marker = "WebUi User Panel Url";
+  const lastIdx = logsText.lastIndexOf(marker);
+  return lastIdx === -1 ? logsText : logsText.slice(lastIdx);
+}
+
+/**
+ * Analyze NapCat logs from the current boot to distinguish a pre-login stall
+ * from normal login progress or captcha/new-device verification prompts.
+ */
+export function analyzeNapCatBootLogs(logsText = "") {
+  const sinceBoot = extractLogsSinceLastBoot(logsText);
+  return {
+    hasLoginConnectStarted: /(?:等待网络连接|网络已连接|正在快速登录|正在密码登录|二维码已保存)/.test(
+      sinceBoot
+    ),
+    needsManualWebUi: /(?:需要验证码|需要新设备验证|异常设备需要验证)/.test(sinceBoot)
+  };
+}

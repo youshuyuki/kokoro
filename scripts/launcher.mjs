@@ -5,6 +5,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  analyzeNapCatBootLogs,
   computeNapCatAuthHash,
   computePasswordMd5,
   findDockerDesktopCandidates,
@@ -140,7 +141,7 @@ async function execText(cmd, args, options = {}) {
   };
 }
 
-async function fetchJsonWithTimeout(url, init = {}, timeoutMs = 3000) {
+async function fetchJsonWithTimeout(url, init = {}, timeoutMs = 5000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -153,6 +154,11 @@ async function fetchJsonWithTimeout(url, init = {}, timeoutMs = 3000) {
       json = null;
     }
     return { status: res.status, ok: res.ok, json, text };
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error(`请求超时（超过 ${Math.ceil(timeoutMs / 1000)} 秒未响应）`);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -307,7 +313,7 @@ async function authenticateNapCatWebUi() {
   return null;
 }
 
-async function callNapCatWebUiApi(endpoint, credential) {
+async function callNapCatWebUiApi(endpoint, credential, timeoutMs = 5000) {
   return fetchJsonWithTimeout(
     `http://127.0.0.1:${NAPCAT_WEBUI_PORT}${endpoint}`,
     {
@@ -318,7 +324,7 @@ async function callNapCatWebUiApi(endpoint, credential) {
       },
       body: "{}"
     },
-    3000
+    timeoutMs
   );
 }
 
@@ -393,12 +399,11 @@ async function checkKokoroObservability(port) {
   }
 }
 
-async function readRecentNapCatCaptchaHint() {
-  const res = await execText("docker", ["logs", "--tail", "25", "kokoro-napcat"], {
+async function readNapCatBootDiagnostics() {
+  const res = await execText("docker", ["logs", "--tail", "80", "kokoro-napcat"], {
     timeoutMs: 3000
   });
-  const combined = `${res.stdout}\n${res.stderr}`;
-  return /需要验证码|需要新设备验证|异常设备需要验证/.test(combined);
+  return analyzeNapCatBootLogs(`${res.stdout}\n${res.stderr}`);
 }
 
 function readHttpBody(req, maxBytes = 16_384) {
@@ -815,8 +820,31 @@ function renderLauncherHtml(sessionToken) {
     };
 
     let currentQrVersion = "";
+    let qrRetryTimer = null;
     let pollTimer = null;
     let panelClosed = false;
+
+    const qrImgEl = document.getElementById("qrImg");
+    const qrPlaceholderEl = document.getElementById("qrPlaceholder");
+    qrImgEl.addEventListener("load", () => {
+      qrImgEl.classList.remove("hidden");
+      qrPlaceholderEl.classList.add("hidden");
+    });
+    qrImgEl.addEventListener("error", () => {
+      if (!currentQrVersion || qrImgEl.dataset.retriedFor === currentQrVersion) {
+        qrImgEl.classList.add("hidden");
+        qrPlaceholderEl.textContent = "正在生成二维码图片...";
+        qrPlaceholderEl.classList.remove("hidden");
+        return;
+      }
+      qrImgEl.dataset.retriedFor = currentQrVersion;
+      if (qrRetryTimer) clearTimeout(qrRetryTimer);
+      qrRetryTimer = setTimeout(() => {
+        if (!panelClosed && currentQrVersion) {
+          qrImgEl.src = "/api/qr.png?token=" + encodeURIComponent(LAUNCHER_TOKEN) + "&v=" + encodeURIComponent(currentQrVersion) + "&r=" + Date.now();
+        }
+      }, 900);
+    });
 
     async function apiFetch(path, options = {}) {
       const headers = new Headers(options.headers || {});
@@ -899,11 +927,18 @@ function renderLauncherHtml(sessionToken) {
         if (status.qrVersion) {
           if (currentQrVersion !== status.qrVersion) {
             currentQrVersion = status.qrVersion;
+            delete qrImg.dataset.retriedFor;
+            qrPlaceholder.textContent = "正在加载二维码图片...";
+            qrImg.classList.add("hidden");
+            qrPlaceholder.classList.remove("hidden");
             qrImg.src = "/api/qr.png?token=" + encodeURIComponent(LAUNCHER_TOKEN) + "&v=" + encodeURIComponent(status.qrVersion);
+          } else if (qrImg.complete && qrImg.naturalWidth > 0) {
+            qrImg.classList.remove("hidden");
+            qrPlaceholder.classList.add("hidden");
           }
-          qrImg.classList.remove("hidden");
-          qrPlaceholder.classList.add("hidden");
         } else {
+          currentQrVersion = "";
+          qrPlaceholder.textContent = "暂未返回二维码，若处于验证码/新设备验证请打开 NapCat 登录页...";
           qrImg.classList.add("hidden");
           qrPlaceholder.classList.remove("hidden");
         }
@@ -992,13 +1027,24 @@ function renderLauncherHtml(sessionToken) {
     });
 
     document.getElementById("btnRefreshQr").addEventListener("click", async () => {
+      const btn = document.getElementById("btnRefreshQr");
+      btn.disabled = true;
+      btn.textContent = "正在刷新...";
       try {
         currentQrVersion = "";
-        await apiFetch("/api/refresh-qr", { method: "POST" });
+        const res = await apiFetch("/api/refresh-qr", { method: "POST" });
+        if (res.restarted) {
+          document.getElementById("qrStatusNotice").className = "notice ok";
+          document.getElementById("qrStatusNotice").textContent =
+            res.message || "已自动重启 NapCat 登录服务，正在重新获取状态...";
+        }
         if (pollTimer) clearTimeout(pollTimer);
         await pollStatus();
       } catch (err) {
         alert("刷新二维码失败: " + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "刷新二维码";
       }
     });
 
@@ -1165,13 +1211,25 @@ function createLauncherApp(sessionToken) {
             return;
           }
         } else {
-          loginPhase = d.loginPhase || "";
-          loginError = d.loginError || "";
-          qrUrl = d.qrcodeurl || "";
-          qrVersion = qrUrl ? crypto.createHash("sha256").update(qrUrl).digest("hex").slice(0, 12) : "";
-          needsManualWebUi = await readRecentNapCatCaptchaHint();
-          setStep("qq_login", "waiting_qr", "QQ 等待登录确认，请点击一键启动或直接扫码");
-          state = "waiting_qr";
+          const diag = await readNapCatBootDiagnostics();
+          if (d.qrcodeurl || d.loginError || diag.needsManualWebUi) {
+            loginPhase = d.loginPhase || "";
+            loginError = d.loginError || "";
+            qrUrl = d.qrcodeurl || "";
+            qrVersion = qrUrl ? crypto.createHash("sha256").update(qrUrl).digest("hex").slice(0, 12) : "";
+            needsManualWebUi = diag.needsManualWebUi;
+            setStep("qq_login", "waiting_qr", "QQ 等待登录确认，请点击一键启动或直接扫码");
+            state = "waiting_qr";
+            return;
+          }
+          setStep(
+            "qq_login",
+            "pending",
+            diag.hasLoginConnectStarted
+              ? "QQ 尚未上线，请点击「一键启动 Kokoro」继续检测"
+              : "NapCat 登录核心初始化停滞，请点击「一键启动 Kokoro」自动重启恢复"
+          );
+          state = "idle";
           return;
         }
       }
@@ -1293,9 +1351,11 @@ function createLauncherApp(sessionToken) {
     }
 
     napcatWebUiUrl = `http://127.0.0.1:${NAPCAT_WEBUI_PORT}/webui?token=${auth.webuiToken}`;
-    const phaseStartAt = Date.now();
+    let phaseStartAt = Date.now();
     const waitDeadline = phaseStartAt + QR_WAIT_TIMEOUT_MS;
     let announcedQrWait = false;
+    let autoRestartAttempts = 0;
+    let fallbackQrRequested = false;
 
     while (Date.now() < waitDeadline) {
       if (epoch !== activeEpoch || shuttingDown) return false;
@@ -1328,8 +1388,10 @@ function createLauncherApp(sessionToken) {
       const nextPhase = typeof d.loginPhase === "string" ? d.loginPhase : "";
       const nextError = typeof d.loginError === "string" ? d.loginError : "";
       const elapsedMs = Date.now() - phaseStartAt;
+      const diag = await readNapCatBootDiagnostics();
+      if (epoch !== activeEpoch || shuttingDown) return false;
 
-      if (nextQrUrl || nextError || elapsedMs >= 8000) {
+      if (nextQrUrl || nextError || diag.needsManualWebUi) {
         if (!announcedQrWait) {
           announcedQrWait = true;
           addLog("等待 QQ 登录确认（请扫描面板二维码或在手机端确认）。");
@@ -1341,19 +1403,77 @@ function createLauncherApp(sessionToken) {
           : "";
         loginPhase = nextPhase;
         loginError = nextError;
-        needsManualWebUi = await readRecentNapCatCaptchaHint();
+        needsManualWebUi = diag.needsManualWebUi;
+
+        if ((diag.needsManualWebUi || nextError) && !nextQrUrl && !fallbackQrRequested) {
+          fallbackQrRequested = true;
+          addLog("密码回退需要额外验证，正在请求备用登录二维码...");
+          await callNapCatWebUiApi("/api/QQLogin/RefreshQRcode", auth.credential, 15_000).catch(
+            () => null
+          );
+          if (epoch !== activeEpoch || shuttingDown) return false;
+          continue;
+        }
 
         let detail = "请使用手机 QQ 扫描面板二维码完成登录";
         if (nextPhase === "qrcode_scanned") {
           detail = "二维码已扫描，请在手机 QQ 上点击确认...";
         } else if (nextPhase === "initializing") {
           detail = "登录授权成功，正在初始化 QQ 协议端...";
-        } else if (needsManualWebUi) {
-          detail = "密码回退需要验证码或新设备验证，请打开 NapCat 登录页或扫码完成";
+        } else if (diag.needsManualWebUi) {
+          detail = nextQrUrl
+            ? "密码回退需要验证码或新设备验证，可直接扫下方二维码或打开 NapCat 登录页"
+            : "密码回退需要验证码或新设备验证，请打开 NapCat 登录页完成";
         } else if (nextError) {
           detail = `登录提示：${nextError}`;
         }
         setStep("qq_login", "waiting_qr", detail);
+      } else if (elapsedMs >= 9000 && !d.qrLoginAccepted && !diag.hasLoginConnectStarted) {
+        if (autoRestartAttempts < 2) {
+          autoRestartAttempts++;
+          state = "starting";
+          setStep(
+            "qq_login",
+            "active",
+            `检测到 NapCat 登录核心停滞（第 ${autoRestartAttempts} 次），正在自动重启登录服务...`
+          );
+          addLog(
+            `检测到 NapCat 登录核心停滞（未触发连接回调），正在自动重启 NapCat 登录服务（第 ${autoRestartAttempts}/2 次）...`
+          );
+          await callNapCatWebUiApi("/api/QQLogin/RestartNapCat", auth.credential, 8000).catch(
+            () => null
+          );
+          await sleep(2500);
+          if (epoch !== activeEpoch || shuttingDown) return false;
+          const reAuthDeadline = Date.now() + 20_000;
+          auth = null;
+          while (Date.now() < reAuthDeadline) {
+            if (epoch !== activeEpoch || shuttingDown) return false;
+            try {
+              auth = await authenticateNapCatWebUi();
+              if (auth) break;
+            } catch {
+              // wait until restarted worker WebUI binds
+            }
+            await sleep(1000);
+          }
+          if (!auth) {
+            setStep("qq_login", "error", "自动重启 NapCat 后未能重新连接 WebUI。");
+            addLog("自动重启 NapCat 后连接 WebUI 失败。");
+            return false;
+          }
+          napcatWebUiUrl = `http://127.0.0.1:${NAPCAT_WEBUI_PORT}/webui?token=${auth.webuiToken}`;
+          phaseStartAt = Date.now();
+          fallbackQrRequested = false;
+          continue;
+        }
+        setStep(
+          "qq_login",
+          "error",
+          "NapCat 多次自动重启后仍未连接 QQ 登录服务（未生成二维码），请点击「停止 Kokoro」后重试。"
+        );
+        addLog("NapCat 多次自动重启仍未进入登录流程，已停止等待。");
+        return false;
       } else {
         state = "starting";
         setStep("qq_login", "active", "正在尝试自动快速登录 / MD5 密码回退登录...");
@@ -1503,12 +1623,44 @@ function createLauncherApp(sessionToken) {
     if (!auth) {
       throw new Error("无法连接 NapCat WebUI（请确认 kokoro-napcat 正在运行）");
     }
-    const res = await callNapCatWebUiApi("/api/QQLogin/RefreshQRcode", auth.credential);
-    if (res.status !== 200 || res.json?.code !== 0) {
-      throw new Error(res.json?.message || `刷新二维码失败 (HTTP ${res.status})`);
+    try {
+      const res = await callNapCatWebUiApi("/api/QQLogin/RefreshQRcode", auth.credential, 15_000);
+      if (res.status === 200 && res.json?.code === 0) {
+        const nextUrl = res.json?.data?.qrcodeurl;
+        if (typeof nextUrl === "string" && nextUrl) {
+          qrUrl = nextUrl;
+          qrVersion = crypto.createHash("sha256").update(nextUrl).digest("hex").slice(0, 12);
+        }
+        addLog("已向 NapCat 请求刷新登录二维码。");
+        return { ok: true, qrVersion };
+      }
+      const msg = res.json?.message || `刷新二维码失败 (HTTP ${res.status})`;
+      throw new Error(msg);
+    } catch (err) {
+      const [statusRes, diag] = await Promise.all([
+        callNapCatWebUiApi("/api/QQLogin/CheckLoginStatus", auth.credential, 5000).catch(
+          () => null
+        ),
+        readNapCatBootDiagnostics()
+      ]);
+      const d = statusRes?.json?.data || {};
+      if (d.isLogin === true) {
+        return { ok: true, alreadyLoggedIn: true };
+      }
+      if (!diag.hasLoginConnectStarted || d.loginPhase === "offline") {
+        addLog("NapCat 登录核心处于停滞状态，刷新二维码时已自动触发 NapCat 登录服务重启...");
+        await callNapCatWebUiApi("/api/QQLogin/RestartNapCat", auth.credential, 8000).catch(
+          () => null
+        );
+        startKokoro({ forceRestartPipeline: true });
+        return {
+          ok: true,
+          restarted: true,
+          message: "检测到 NapCat 登录核心未响应，已自动重启登录服务以重新生成二维码。"
+        };
+      }
+      throw err;
     }
-    addLog("已向 NapCat 请求刷新登录二维码。");
-    return { ok: true };
   }
 
   async function updatePassword({ password, clear, applyNow }) {
@@ -1533,7 +1685,8 @@ function createLauncherApp(sessionToken) {
 
     let applied = false;
     if (applyNow && (await checkDockerReady())) {
-      addLog("正在更新 kokoro-napcat 容器环境变量（保持固定 MAC 与数据卷）...");
+      addLog("正在优雅停止并更新 kokoro-napcat 容器环境变量（保持固定 MAC 与数据卷）...");
+      await execText("docker", ["compose", "stop", "-t", "10", "napcat"], { timeoutMs: 30_000 });
       const upRes = await execText(
         "docker",
         ["compose", "up", "-d", "--no-deps", "napcat"],

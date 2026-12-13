@@ -1,7 +1,9 @@
 import { describe, expect, test } from "vitest";
 import {
+  analyzeNapCatBootLogs,
   computeNapCatAuthHash,
   computePasswordMd5,
+  extractLogsSinceLastBoot,
   findDockerDesktopCandidates,
   hasEstablishedPort3001,
   hasListeningPort3001,
@@ -103,5 +105,33 @@ describe("Kokoro Windows launcher helpers", () => {
     expect(isValidSessionToken("secret-token-124", "secret-token-123")).toBe(false);
     expect(isValidSessionToken("short", "secret-token-123")).toBe(false);
     expect(isValidSessionToken("", "secret-token-123")).toBe(false);
+  });
+
+  test("analyzes only the latest NapCat boot logs for stalls vs captcha prompts", () => {
+    const stalledLogs = [
+      "[info] [NapCat] [WebUi] WebUi User Panel Url: http://127.0.0.1:6099/webui?token=old",
+      "[info] 等待网络连接...",
+      "[warn] 需要验证码",
+      "[info] [NapCat] [WebUi] WebUi User Panel Url: http://[::]:6099/webui?token=abc",
+      "617f9f0d9cd29d97eb435f0a676f48bb17be60799c778689f43377f17f6dd659"
+    ].join("\n");
+
+    expect(extractLogsSinceLastBoot(stalledLogs)).not.toContain("需要验证码");
+    expect(analyzeNapCatBootLogs(stalledLogs)).toEqual({
+      hasLoginConnectStarted: false,
+      needsManualWebUi: false
+    });
+
+    const captchaBootLogs = [
+      "[info] [NapCat] [WebUi] WebUi User Panel Url: http://[::]:6099/webui?token=abc",
+      "[info] 等待网络连接...",
+      "[info] 正在快速登录 2659322267",
+      "[NapCat] [WebUi] 自动密码回退登录需要验证码，请在登录页面继续完成: 2659322267"
+    ].join("\n");
+
+    expect(analyzeNapCatBootLogs(captchaBootLogs)).toEqual({
+      hasLoginConnectStarted: true,
+      needsManualWebUi: true
+    });
   });
 });
